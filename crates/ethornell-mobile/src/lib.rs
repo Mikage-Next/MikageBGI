@@ -148,7 +148,7 @@ fn redact_class(message: &str) -> String {
     } else if message.contains("denied") || message.contains("roots") {
         "filesystem policy denied operation".into()
     } else if message.contains("font") {
-        "CJK font unavailable or invalid".into()
+        format!("CJK font unavailable or invalid ({})", font_reason(message))
     } else if message.contains("surface")
         || message.contains("wgpu")
         || message.contains("adapter")
@@ -160,6 +160,27 @@ fn redact_class(message: &str) -> String {
         "audio initialization or suspension failed".into()
     } else {
         "runtime resource/VM operation failed".into()
+    }
+}
+// Which font failure this is, as a fixed word: the message itself may hold
+// paths or script text.
+fn font_reason(message: &str) -> &'static str {
+    if message.contains("session not initialized") {
+        "no_session"
+    } else if message.contains("lacks") || message.contains("missing") {
+        "missing_glyphs"
+    } else if message.contains("invalid font or face index") {
+        "invalid_face"
+    } else if message.contains("no usable system font") {
+        "no_system_font"
+    } else if message.contains("io error") {
+        "io"
+    } else if message.contains("parse error") || message.contains("unsupported format") {
+        "parse"
+    } else if message.contains("VM") || message.contains("native") {
+        "vm"
+    } else {
+        "other"
     }
 }
 // Driver text can contain labels/paths/shader source. Expose only fixed
@@ -569,6 +590,12 @@ mod tests {
         assert_eq!(redact("no compatible wgpu adapter"),"GPU stage=2 reason=adapter_unavailable");
         assert!(!redact("GPU error: shader secret/private/path").contains("secret"));
         assert!(!redact("adapter does not meet 2D renderer limits: unknown_secret: requested 1, available 0").contains("secret"));
+    }
+    #[test]
+    fn font_failures_name_a_fixed_reason() {
+        assert_eq!(redact("CPU font session not initialized; host_runtime_diag:7:714:2528:128:95:0"),"CJK font unavailable or invalid (no_session) stop=7 pc=714 offset=2528 group=128 id=95 cause=0");
+        assert_eq!(redact("invalid font or face index 3"),"CJK font unavailable or invalid (invalid_face)");
+        assert_eq!(redact("io error: /secret/fonts/x.ttf"),"CJK font unavailable or invalid (io)");
     }
     #[test]
     fn policy_diagnostics_expose_only_numeric_stage_and_errno() {
