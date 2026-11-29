@@ -77,13 +77,18 @@ pub(super) fn encode_utf8_codepoint(value: u32) -> Vec<u8> {
     bytes
 }
 
+/// One native UTF-8 character. A byte that does not start a whole sequence
+/// is one character of its own value: the probe picks UTF-8 from the first
+/// few sequences only, so CP932/GBK bytes can follow them (顔のない月 CHS
+/// stopped on such a string in scrmsg's search, Sys 0x66), and the game
+/// runs on Windows, where the target does not stop on them.
 fn utf8_character(bytes: &[u8]) -> VmResult<(u32, usize)> {
     let first = bytes.first().copied().unwrap_or(0);
     if first < 0x80 { return Ok((u32::from(first), 1)); }
     let width = first.leading_ones() as usize;
     if !(2..=6).contains(&width) || bytes.get(1..width)
         .is_none_or(|tail| tail.iter().any(|b| b & 0xc0 != 0x80)) {
-        return Err(VmError::Runtime("invalid native UTF-8 character".into()));
+        return Ok((u32::from(first), 1));
     }
     let mut value = u32::from(first & ((1 << (7 - width)) - 1));
     for &byte in &bytes[1..width] { value = (value << 6) | u32::from(byte & 0x3f); }

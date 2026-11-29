@@ -16407,6 +16407,10 @@ mod tests {
             }
         }
         assert_eq!(super::version_system::character_info(&[0xed, 0xa0, 0xbd, 0xed, 0xb9, 0x82], 1).unwrap(), (6, 0x1f642, true));
+        // Bytes that are not UTF-8 are one character each, not a VM error.
+        assert_eq!(super::version_system::character_info(&[0x81, 0x75], 1).unwrap().0, 1);
+        assert_eq!(super::version_system::character_info(&[0xe3, 0x81], 1).unwrap().0, 1);
+        assert_eq!(super::version_system::find_native_string("「あ」".as_bytes(), &[0x81, 0x75], 1).unwrap(), None);
     }
 
     #[test]
