@@ -422,6 +422,7 @@ impl HostRuntime {
         runtime.use_host_clock();
         runtime.api.host.enabled = true;
         runtime.api.native_timing.enabled = true;
+        ethornell_vm::perf::enable();
         runtime.api.host.input_trace = config.trace;
         runtime.api.native_dialog_presentation = false;
         // Desktop diagnostic environment knobs are not session configuration.
@@ -975,10 +976,19 @@ impl HostRuntime {
         renderer.render()?;
         if let Some(summary) = self.step_timing.record(vm_time, prepare_time, render_started.elapsed()) {
             let top = self.runtime.api.native_timing.take_top(8);
-            tracing::warn!(target: "ethornell::perf", top = %top, "{summary}");
+            let (switch_ns, switches, poll_ns) = ethornell_vm::perf::take();
+            tracing::warn!(
+                target: "ethornell::perf",
+                top = %top,
+                switch_ms = switch_ns / 1_000_000,
+                switches,
+                poll_ms = poll_ns / 1_000_000,
+                "{summary}"
+            );
         } else if self.step_timing.frames == 0 {
             // A fast window: start the call totals over with the frame totals.
             self.runtime.api.native_timing.take_top(0);
+            ethornell_vm::perf::take();
         }
         self.runtime.api.presentation_state =
             self.runtime

@@ -433,6 +433,37 @@ pub struct ShortcutInstallerWorkflowRequest {
     pub create_desktop: bool,
 }
 
+/// Process-wide time counters for hosts without a profiler: thread hand-over
+/// in the scheduler and procedure polling. Off until a host enables them.
+pub mod perf {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static SWITCH_NS: AtomicU64 = AtomicU64::new(0);
+    static SWITCHES: AtomicU64 = AtomicU64::new(0);
+    static POLL_NS: AtomicU64 = AtomicU64::new(0);
+    pub fn enable() {
+        ENABLED.store(true, Relaxed);
+    }
+    pub(crate) fn now() -> Option<std::time::Instant> {
+        ENABLED.load(Relaxed).then(std::time::Instant::now)
+    }
+    pub(crate) fn add_switch(started: Option<std::time::Instant>) {
+        if let Some(started) = started {
+            SWITCH_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            SWITCHES.fetch_add(1, Relaxed);
+        }
+    }
+    pub(crate) fn add_poll(started: Option<std::time::Instant>) {
+        if let Some(started) = started {
+            POLL_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+    /// (thread hand-over ns, hand-overs, procedure polling ns), and a reset.
+    pub fn take() -> (u64, u64, u64) {
+        (SWITCH_NS.swap(0, Relaxed), SWITCHES.swap(0, Relaxed), POLL_NS.swap(0, Relaxed))
+    }
+}
+
 pub trait SysApi {
     fn inspect_native_display_object(&self,_object:i32)->Result<NativeObjectInspector,i32> {Err(7)}
     fn edit_native_display_object(&mut self,_object:i32,_key:u8,_value:i32)->VmResult<()> {
@@ -2974,7 +3005,10 @@ impl Vm {
         } else if self.pending_host_request.is_some() {
             Some(VmStopReason::WaitingForHost)
         } else {
-            self.poll_current_procedure(api, trace_events)
+            let started = crate::perf::now();
+            let wait = self.poll_current_procedure(api, trace_events);
+            crate::perf::add_poll(started);
+            wait
         };
         if let Some(reason) = procedure_wait {
             stop_reason = reason;

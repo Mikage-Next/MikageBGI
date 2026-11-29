@@ -749,6 +749,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn bench_yielding_threads() {
+        for diagnostics in [true, false] {
+            let mut root = Vm::new();
+            for _ in 0..8 {
+                let mut p = program(0x80, "sys1", 0x5f);
+                let one = p.instructions[0].clone();
+                let list = std::sync::Arc::make_mut(&mut p.instructions);
+                for i in 1..4000u32 { let mut inst = one.clone(); inst.offset = (8 + 2 * i) as _; list.push(inst); }
+                root.start_async_program_with_args(Value::Program(std::sync::Arc::new(p)), vec![], false).unwrap();
+            }
+            let mut host = Host::default();
+            let options = VmRunOptions { collect_diagnostics: diagnostics, ..Default::default() };
+            for _ in 0..50 { root.run_loaded(&mut host, &options); }
+            let started = std::time::Instant::now();
+            for _ in 0..500 { root.run_loaded(&mut host, &options); }
+            eprintln!("diagnostics={diagnostics} per pass {:?}", started.elapsed() / 500);
+        }
+    }
+
+    #[test]
     fn native_snapshot_decodes_wrapped_operand_ring_and_preserves_memory_output_isolation() {
         let mut root = Vm::new();
         let mut p = program(0xb0, "usr1", 0x84);

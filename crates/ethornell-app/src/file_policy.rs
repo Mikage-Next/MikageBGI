@@ -114,7 +114,12 @@ fn relative(name: &str) -> Option<PathBuf> {
 // read-only. It never denotes host IO in the resource directory and never
 // imports original save bytes.
 pub(crate) fn user_data_alias(name: &str) -> String {
-    let normalized = name.replace('\\', "/");
+    // Win32 treats repeated separators as one; 顔のない月 saves under
+    // "bgi-resource" + two backslashes + "UserData", which missed the alias.
+    let mut normalized = name.replace('\\', "/");
+    while normalized.contains("//") {
+        normalized = normalized.replace("//", "/");
+    }
     if let Some(rest) = normalized.strip_prefix("bgi-resource/") {
         let first = rest.split('/').next().unwrap_or("");
         if first.eq_ignore_ascii_case("UserData") || is_root_save_file(rest) {
@@ -1798,5 +1803,17 @@ mod tests {
         });
         assert!(!restricted());
         std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    #[test]
+    fn repeated_separators_still_reach_the_user_tree() {
+        assert_eq!(
+            super::user_data_alias("bgi-resource\\\\UserData\\save.sud"),
+            "bgi-user/UserData/save.sud"
+        );
+        assert!(super::is_user_alias("bgi-resource\\\\UserData\\save.sud"));
     }
 }

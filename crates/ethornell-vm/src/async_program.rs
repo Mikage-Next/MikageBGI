@@ -407,6 +407,7 @@ impl Vm {
             let options = VmRunOptions {
                 ..run_options.clone()
             };
+            let switch_started = crate::perf::now();
             let mut task = self.async_tasks.remove(cursor);
             transfer_async_shared_state(self, &mut task.vm);
             let mut others = std::mem::take(&mut self.async_tasks);
@@ -421,7 +422,9 @@ impl Vm {
             } else {
                 self.root_procedure_active
             };
+            crate::perf::add_switch(switch_started);
             let report = task.vm.run_loaded_internal(api, &options, false);
+            let switch_started = crate::perf::now();
             self.pass_yields += task.vm.pass_yields;
             if options.collect_diagnostics || report.stop_reason.is_fatal() {
                 self.async_reports.push(report.clone());
@@ -491,6 +494,7 @@ impl Vm {
             }
             scheduler_tasks.insert(cursor.min(scheduler_tasks.len()), task);
             self.async_tasks = scheduler_tasks;
+            crate::perf::add_switch(switch_started);
             scheduler_hops += 1;
             if report.stop_reason.is_fatal()
                 || report.stop_reason == VmStopReason::InterpreterTerminated
