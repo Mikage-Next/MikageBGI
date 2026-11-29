@@ -1061,6 +1061,8 @@ struct RuntimeTraceApi {
     engine_time_ms: u64,
     presentation_state: i32,
     performance_profile: RuntimePerformanceProfile,
+    /// Host-only: time from each native dispatch to the next, by call.
+    pub(crate) native_timing: NativeTiming,
     /// dword_518930, filled on first use (sub_46F100 measures the clock for
     /// one second).
     graphics_capabilities: Option<[u32; 16]>,
@@ -1576,6 +1578,7 @@ impl RuntimeTraceApi {
             engine_time_ms: 0,
             presentation_state: 0,
             performance_profile: RuntimePerformanceProfile::default(),
+            native_timing: NativeTiming::default(),
             graphics_capabilities: None,
             object_cache_budget_size: (800, 600),
             debug_graph: std::env::var("DEBUG").ok().as_deref() == Some("1"),
@@ -2522,6 +2525,7 @@ impl RuntimeTraceApi {
     }
 
     fn record_call(&mut self, group: u8, id: u16) {
+        self.native_timing.dispatch(group, id);
         self.total_native_calls = self.total_native_calls.wrapping_add(1);
         self.last_native_call = Some(ethornell_vm::NativeOpcode { group, id });
         if !self.call_coverage_enabled {
@@ -22811,6 +22815,58 @@ impl RuntimeTraceApi {
     }
 }
 
+/// Where VM time goes on a device without a profiler: each span from one
+/// native dispatch to the next (the call, then the bytecode after it) is
+/// charged to that call. Off unless a host turns it on.
+#[derive(Default)]
+pub(crate) struct NativeTiming {
+    pub(crate) enabled: bool,
+    current: Option<((u8, u16), std::time::Instant)>,
+    totals: std::collections::HashMap<(u8, u16), (std::time::Duration, u32)>,
+}
+
+impl NativeTiming {
+    /// Starts a VM slice; time before the first call is charged to 00:00.
+    pub(crate) fn begin(&mut self) {
+        if self.enabled {
+            self.current = Some(((0, 0), std::time::Instant::now()));
+        }
+    }
+    fn dispatch(&mut self, group: u8, id: u16) {
+        if !self.enabled {
+            return;
+        }
+        let now = std::time::Instant::now();
+        self.close(now);
+        self.current = Some(((group, id), now));
+    }
+    pub(crate) fn end(&mut self) {
+        if self.enabled {
+            self.close(std::time::Instant::now());
+        }
+    }
+    fn close(&mut self, now: std::time::Instant) {
+        if let Some((key, start)) = self.current.take() {
+            let entry = self.totals.entry(key).or_default();
+            entry.0 += now.duration_since(start);
+            entry.1 += 1;
+        }
+    }
+    /// The `n` costliest calls as `GG:II=ms/count`, and a reset.
+    pub(crate) fn take_top(&mut self, n: usize) -> String {
+        let mut totals: Vec<_> = self.totals.drain().collect();
+        totals.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        totals
+            .iter()
+            .take(n)
+            .map(|((group, id), (time, count))| {
+                format!("{group:02X}:{id:02X}={:.0}ms/{count}", time.as_secs_f64() * 1000.0)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 impl ethornell_vm::SysApi for RuntimeTraceApi {
     fn allow_direct_filesystem_fallback(&self) -> bool {
         !self.host.enabled
@@ -23369,6 +23425,9 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             let ok = result.is_ok();
             self.file_exists_cache.clear();
             self.file_size_cache.clear();
+            if let Err(error) = &result {
+                tracing::warn!(path, %error, "save write failed");
+            }
             if !ok {
                 self.host
                     .unsupported("save path denied or atomic write failed");

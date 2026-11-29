@@ -244,7 +244,8 @@ struct StepTiming {
     max: std::time::Duration,
 }
 impl StepTiming {
-    fn record(&mut self, vm: std::time::Duration, prepare: std::time::Duration, render: std::time::Duration) {
+    /// The summary of a slow 5 s window when one ends.
+    fn record(&mut self, vm: std::time::Duration, prepare: std::time::Duration, render: std::time::Duration) -> Option<String> {
         let now = std::time::Instant::now();
         let start = *self.window_start.get_or_insert(now);
         let total = vm + prepare + render;
@@ -257,23 +258,23 @@ impl StepTiming {
         self.render += render;
         self.max = self.max.max(total);
         if now.duration_since(start) < std::time::Duration::from_secs(5) {
-            return;
+            return None;
         }
-        if self.slow_frames * 10 >= self.frames {
+        let summary = (self.slow_frames * 10 >= self.frames).then(|| {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / f64::from(self.frames.max(1));
-            tracing::warn!(
-                target: "ethornell::perf",
-                fps = format!("{:.1}", f64::from(self.frames) / now.duration_since(start).as_secs_f64()),
-                slow = self.slow_frames,
-                frames = self.frames,
-                vm_ms = format!("{:.1}", ms(self.vm)),
-                prepare_ms = format!("{:.1}", ms(self.prepare)),
-                render_ms = format!("{:.1}", ms(self.render)),
-                max_ms = format!("{:.1}", self.max.as_secs_f64() * 1000.0),
-                "slow engine frames"
-            );
-        }
+            format!(
+                "slow engine frames fps={:.1} slow={} frames={} vm_ms={:.1} prepare_ms={:.1} render_ms={:.1} max_ms={:.1}",
+                f64::from(self.frames) / now.duration_since(start).as_secs_f64(),
+                self.slow_frames,
+                self.frames,
+                ms(self.vm),
+                ms(self.prepare),
+                ms(self.render),
+                self.max.as_secs_f64() * 1000.0,
+            )
+        });
         *self = StepTiming { window_start: Some(now), ..Default::default() };
+        summary
     }
 }
 /// `U+2665 U+E000` list for logs: code points only, so no script text leaks
@@ -420,6 +421,7 @@ impl HostRuntime {
         })?;
         runtime.use_host_clock();
         runtime.api.host.enabled = true;
+        runtime.api.native_timing.enabled = true;
         runtime.api.host.input_trace = config.trace;
         runtime.api.native_dialog_presentation = false;
         // Desktop diagnostic environment knobs are not session configuration.
@@ -890,6 +892,7 @@ impl HostRuntime {
             .map_err(|e| EthornellError::Other(e.to_string()))?;
         let audio_required = self.audio.is_some();
         let vm_started = std::time::Instant::now();
+        self.runtime.api.native_timing.begin();
         let report = runtime_frontend::drive_runtime_frame_checked(
             &mut self.runtime,
             &mut self.input_queue,
@@ -947,6 +950,7 @@ impl HostRuntime {
         if std::mem::take(&mut self.runtime.api.pending_window_close_request) {
             self.request_close()?;
         }
+        self.runtime.api.native_timing.end();
         let vm_time = vm_started.elapsed();
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
@@ -969,7 +973,13 @@ impl HostRuntime {
         let render_started = std::time::Instant::now();
         let prepare_time = render_started.duration_since(prepare_started);
         renderer.render()?;
-        self.step_timing.record(vm_time, prepare_time, render_started.elapsed());
+        if let Some(summary) = self.step_timing.record(vm_time, prepare_time, render_started.elapsed()) {
+            let top = self.runtime.api.native_timing.take_top(8);
+            tracing::warn!(target: "ethornell::perf", top = %top, "{summary}");
+        } else if self.step_timing.frames == 0 {
+            // A fast window: start the call totals over with the frame totals.
+            self.runtime.api.native_timing.take_top(0);
+        }
         self.runtime.api.presentation_state =
             self.runtime
                 .api

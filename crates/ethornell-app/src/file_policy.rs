@@ -871,7 +871,7 @@ impl FilePolicy {
             if create {
                 let created = unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o700) };
                 if created == 0 {
-                    dir.sync_all()?;
+                    sync_directory(&dir);
                 }
             }
             let fd = unsafe {
@@ -895,7 +895,8 @@ impl FilePolicy {
         if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        dir.sync_all()
+        sync_directory(&dir);
+        Ok(())
     }
     pub fn probe_writable(&self, name: &str) -> io::Result<()> {
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -954,10 +955,9 @@ impl FilePolicy {
         {
             return Err(io::Error::last_os_error());
         }
-        from_dir
-            .sync_all()
-            .and_then(|_| to_dir.sync_all())
-            .map_err(|e| io::Error::new(e.kind(), "rename committed; durability uncertain"))
+        sync_directory(&from_dir);
+        sync_directory(&to_dir);
+        Ok(())
     }
     #[cfg(fd_policy)]
     pub fn delete(&self, name: &str) -> io::Result<()> {
@@ -966,7 +966,8 @@ impl FilePolicy {
         if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        dir.sync_all()
+        sync_directory(&dir);
+        Ok(())
     }
     #[cfg(fd_policy)]
     pub fn read_user(&self, name: &str) -> io::Result<Vec<u8>> {
@@ -1046,8 +1047,8 @@ impl FilePolicy {
             {
                 return Err(io::Error::last_os_error());
             }
-            dir.sync_all()
-                .map_err(|e| io::Error::new(e.kind(), "save committed; durability uncertain"))
+            sync_directory(&dir);
+            Ok(())
         })();
         if result.is_err() {
             unsafe {
@@ -1119,6 +1120,19 @@ impl FilePolicy {
     }
     pub fn atomic_write(&self, _: &str, _: &[u8]) -> io::Result<()> {
         Self::unavailable()
+    }
+}
+
+/// Flushes a directory's entries after a create, rename or delete, best
+/// effort. The change itself is already made when this runs, so a failed
+/// flush must not report the save as failed: std's `sync_all` is
+/// fcntl(F_FULLFSYNC) on Apple systems, which a directory may refuse, and
+/// the game then stopped with "save path denied" right after saving.
+#[cfg(fd_policy)]
+fn sync_directory(dir: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    if unsafe { libc::fsync(dir.as_raw_fd()) } < 0 {
+        tracing::debug!(error = %io::Error::last_os_error(), "directory flush failed");
     }
 }
 
