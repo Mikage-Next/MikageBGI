@@ -976,13 +976,14 @@ impl HostRuntime {
         renderer.render()?;
         if let Some(summary) = self.step_timing.record(vm_time, prepare_time, render_started.elapsed()) {
             let top = self.runtime.api.native_timing.take_top(8);
-            let (switch_ns, switches, poll_ns) = ethornell_vm::perf::take();
+            let (switch_ns, switches, poll_ns, window_bytes) = ethornell_vm::perf::take();
             tracing::warn!(
                 target: "ethornell::perf",
                 top = %top,
                 switch_ms = switch_ns / 1_000_000,
                 switches,
                 poll_ms = poll_ns / 1_000_000,
+                window_kib_per_switch = window_bytes / switches.max(1) / 1024,
                 "{summary}"
             );
         } else if self.step_timing.frames == 0 {

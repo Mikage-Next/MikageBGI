@@ -441,6 +441,7 @@ pub mod perf {
     static SWITCH_NS: AtomicU64 = AtomicU64::new(0);
     static SWITCHES: AtomicU64 = AtomicU64::new(0);
     static POLL_NS: AtomicU64 = AtomicU64::new(0);
+    static WINDOW_BYTES: AtomicU64 = AtomicU64::new(0);
     pub fn enable() {
         ENABLED.store(true, Relaxed);
     }
@@ -458,9 +459,20 @@ pub mod perf {
             POLL_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         }
     }
-    /// (thread hand-over ns, hand-overs, procedure polling ns), and a reset.
-    pub fn take() -> (u64, u64, u64) {
-        (SWITCH_NS.swap(0, Relaxed), SWITCHES.swap(0, Relaxed), POLL_NS.swap(0, Relaxed))
+    pub(crate) fn add_window_bytes(bytes: usize) {
+        if ENABLED.load(Relaxed) {
+            WINDOW_BYTES.fetch_add(bytes as u64, Relaxed);
+        }
+    }
+    /// (thread hand-over ns, hand-overs, procedure polling ns, local window
+    /// bytes moved), and a reset.
+    pub fn take() -> (u64, u64, u64, u64) {
+        (
+            SWITCH_NS.swap(0, Relaxed),
+            SWITCHES.swap(0, Relaxed),
+            POLL_NS.swap(0, Relaxed),
+            WINDOW_BYTES.swap(0, Relaxed),
+        )
     }
 }
 
