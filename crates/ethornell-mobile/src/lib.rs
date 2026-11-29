@@ -416,7 +416,12 @@ pub unsafe extern "C" fn ethornell_android_create(config: *const ConfigV1, out: 
                 }
                 0
             }
-            Err(e) => fail(classify(&e.to_string()), redact(&e.to_string())),
+            Err(e) => {
+                // The ABI message is redacted to a class; the log keeps the
+                // full reason for diagnostics.
+                tracing::warn!(error = %e, "runtime create failed");
+                fail(classify(&e.to_string()), redact(&e.to_string()))
+            }
         }
     })
 }

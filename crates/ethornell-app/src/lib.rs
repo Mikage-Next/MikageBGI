@@ -2873,17 +2873,22 @@ impl RuntimeTraceApi {
             return true;
         }
         let Some(entry) = find_runtime_resource(&self.manager, archive_name, resource_name) else {
+            tracing::warn!(archive_name, resource_name, "graph image not found in any archive or overlay");
             return false;
         };
         let mut bytes = std::mem::take(&mut self.image_decode_buffer);
         if bytes.capacity() > IMAGE_DECODE_BUFFER_MAX_CAPACITY {
             bytes = Vec::new();
         }
-        if self
-            .manager
-            .read_by_entry_decoded_into(&entry, &mut bytes)
-            .is_err()
-        {
+        if let Err(error) = self.manager.read_by_entry_decoded_into(&entry, &mut bytes) {
+            tracing::warn!(
+                archive_name,
+                resource_name,
+                source = %entry.archive_path.display(),
+                entry = %entry.entry_name,
+                %error,
+                "graph image read failed"
+            );
             self.image_decode_buffer = if bytes.capacity() <= IMAGE_DECODE_BUFFER_MAX_CAPACITY {
                 bytes
             } else {
