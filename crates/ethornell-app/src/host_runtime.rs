@@ -19,7 +19,10 @@ fn admit_step(last_tick: &mut Option<u64>, remainder: &mut u64, now: u64) -> Res
         *last_tick = Some(now);
         return Err(EthornellError::Other("non-monotonic host clock".into()));
     }
-    if now - last < 16_000_000 {
+    // At most one engine frame per 60 Hz refresh, with room for display
+    // link jitter: a 16.0 ms floor rejected every early 60 Hz callback (15.9
+    // ms) and halved the frame rate.
+    if now - last < 12_000_000 {
         return Ok(None);
     }
     *last_tick = Some(now);
@@ -226,6 +229,52 @@ pub struct HostRuntime {
     vm_budget: ethornell_vm::VmResourceBudget,
     /// Characters already reported as missing from the text font.
     logged_missing_glyphs: std::collections::BTreeSet<char>,
+    step_timing: StepTiming,
+}
+/// Where engine frames spend their time, logged every few seconds while
+/// frames run long (the host has no profiler on device).
+#[derive(Default)]
+struct StepTiming {
+    window_start: Option<std::time::Instant>,
+    frames: u32,
+    slow_frames: u32,
+    vm: std::time::Duration,
+    prepare: std::time::Duration,
+    render: std::time::Duration,
+    max: std::time::Duration,
+}
+impl StepTiming {
+    fn record(&mut self, vm: std::time::Duration, prepare: std::time::Duration, render: std::time::Duration) {
+        let now = std::time::Instant::now();
+        let start = *self.window_start.get_or_insert(now);
+        let total = vm + prepare + render;
+        self.frames += 1;
+        if total > std::time::Duration::from_millis(16) {
+            self.slow_frames += 1;
+        }
+        self.vm += vm;
+        self.prepare += prepare;
+        self.render += render;
+        self.max = self.max.max(total);
+        if now.duration_since(start) < std::time::Duration::from_secs(5) {
+            return;
+        }
+        if self.slow_frames * 10 >= self.frames {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / f64::from(self.frames.max(1));
+            tracing::warn!(
+                target: "ethornell::perf",
+                fps = format!("{:.1}", f64::from(self.frames) / now.duration_since(start).as_secs_f64()),
+                slow = self.slow_frames,
+                frames = self.frames,
+                vm_ms = format!("{:.1}", ms(self.vm)),
+                prepare_ms = format!("{:.1}", ms(self.prepare)),
+                render_ms = format!("{:.1}", ms(self.render)),
+                max_ms = format!("{:.1}", self.max.as_secs_f64() * 1000.0),
+                "slow engine frames"
+            );
+        }
+        *self = StepTiming { window_start: Some(now), ..Default::default() };
+    }
 }
 /// `U+2665 U+E000` list for logs: code points only, so no script text leaks
 /// beyond the single characters.
@@ -419,6 +468,7 @@ impl HostRuntime {
             audio_suspended: false,
             vm_budget: host_vm_budget(host_physical_memory()),
             logged_missing_glyphs: Default::default(),
+            step_timing: Default::default(),
         })
     }
     pub fn scope<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
@@ -839,6 +889,7 @@ impl HostRuntime {
             .check_resource_budget(self.vm_budget)
             .map_err(|e| EthornellError::Other(e.to_string()))?;
         let audio_required = self.audio.is_some();
+        let vm_started = std::time::Instant::now();
         let report = runtime_frontend::drive_runtime_frame_checked(
             &mut self.runtime,
             &mut self.input_queue,
@@ -896,9 +947,11 @@ impl HostRuntime {
         if std::mem::take(&mut self.runtime.api.pending_window_close_request) {
             self.request_close()?;
         }
+        let vm_time = vm_started.elapsed();
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
+        let prepare_started = std::time::Instant::now();
         renderer.check_gpu()?;
         renderer.set_virtual_size(
             self.runtime.api.screen_width.max(1) as f32,
@@ -913,7 +966,10 @@ impl HostRuntime {
             renderer.submit(&commands);
         }
         self.runtime.api.performance_profile.end(changed);
+        let render_started = std::time::Instant::now();
+        let prepare_time = render_started.duration_since(prepare_started);
         renderer.render()?;
+        self.step_timing.record(vm_time, prepare_time, render_started.elapsed());
         self.runtime.api.presentation_state =
             self.runtime
                 .api
