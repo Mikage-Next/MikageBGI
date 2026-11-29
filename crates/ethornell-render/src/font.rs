@@ -70,6 +70,28 @@ impl FontProvider {
             .collect()
     }
 
+    /// Logs characters of `text` the font lacks, each once per process,
+    /// and lets the caller draw them blank. Games on Windows reach such
+    /// characters through GDI font linking; ending the session over one
+    /// symbol (a patch font without U+2015) is worse than a blank cell.
+    pub fn warn_missing_coverage(font: &FontArc, text: &str) {
+        static LOGGED: std::sync::Mutex<std::collections::BTreeSet<char>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let missing = Self::missing_glyphs(font, text);
+        if missing.is_empty() {
+            return;
+        }
+        let Ok(mut logged) = LOGGED.lock() else { return };
+        let new: Vec<String> = missing
+            .into_iter()
+            .filter(|ch| logged.len() < 256 && logged.insert(*ch))
+            .map(|ch| format!("U+{:04X}", u32::from(ch)))
+            .collect();
+        if !new.is_empty() {
+            tracing::warn!(chars = %new.join(" "), "GPU text font lacks glyphs; drawing them blank");
+        }
+    }
+
     pub fn require_coverage(font: &FontArc, text: &str) -> Result<()> {
         let missing = Self::missing_glyphs(font, text);
         if missing.is_empty() {
@@ -436,38 +458,75 @@ fn be_u32(bytes: &[u8]) -> u32 {
 }
 
 /// A font that draws what `primary` has, and the characters it lacks with
-/// `fallback`, scaled to `primary`'s em. A game's own font (often a patch's
-/// font for its remapped codes) covers the script but rarely the menus,
-/// names and symbols the host font has.
+/// the first of `fallbacks` that has them, scaled to `primary`'s em. A
+/// game's own font (often a patch's font for its remapped codes) covers the
+/// script but rarely the menus, names and symbols the host fonts have.
 ///
-/// Fallback glyphs are numbered after the primary's; metrics, kerning
-/// between primary glyphs, `codepoint_ids` and `font_data` are the
-/// primary's.
+/// Glyph ids are 16-bit, and a patch font plus a full CJK face can hold
+/// more glyphs than that together, so fallback glyphs get ids after the
+/// primary's as they are first asked for. Metrics, kerning between primary
+/// glyphs, `codepoint_ids` and `font_data` are the primary's.
 pub struct FallbackFont {
     primary: FontArc,
-    fallback: FontArc,
+    fallbacks: Vec<(FontArc, f32)>,
     offset: u32,
-    scale: f32,
+    slots: std::sync::RwLock<FallbackSlots>,
+}
+
+#[derive(Default)]
+struct FallbackSlots {
+    /// (fallback index, its glyph id) -> combined id.
+    combined: std::collections::HashMap<(usize, u16), u16>,
+    /// combined id - offset -> (fallback index, its glyph id).
+    sources: Vec<(usize, u16)>,
 }
 
 impl FallbackFont {
     pub fn new(primary: FontArc, fallback: FontArc) -> FontArc {
-        let scale = match (primary.units_per_em(), fallback.units_per_em()) {
-            (Some(primary), Some(fallback)) if fallback > 0.0 => primary / fallback,
-            _ => 1.0,
+        Self::with_fallbacks(primary, vec![fallback])
+    }
+
+    pub fn with_fallbacks(primary: FontArc, fallbacks: Vec<FontArc>) -> FontArc {
+        let em = primary.units_per_em();
+        let fallbacks = fallbacks
+            .into_iter()
+            .map(|fallback| {
+                let scale = match (em, fallback.units_per_em()) {
+                    (Some(primary), Some(fallback)) if fallback > 0.0 => primary / fallback,
+                    _ => 1.0,
+                };
+                (fallback, scale)
+            })
+            .collect();
+        let offset = (primary.glyph_count() as u32).min(u16::MAX as u32);
+        FontArc::new(Self { primary, fallbacks, offset, slots: Default::default() })
+    }
+
+    /// The fallback font, its scale and its glyph behind `id`, if `id` is a
+    /// fallback glyph.
+    fn fallback_id(&self, id: GlyphId) -> Option<(&FontArc, f32, GlyphId)> {
+        let index = (id.0 as u32).checked_sub(self.offset)? as usize;
+        let (font, glyph) = *self.slots.read().ok()?.sources.get(index)?;
+        let (fallback, scale) = self.fallbacks.get(font)?;
+        Some((fallback, *scale, GlyphId(glyph)))
+    }
+
+    fn combined_id(&self, font: usize, glyph: GlyphId) -> GlyphId {
+        let Ok(mut slots) = self.slots.write() else { return GlyphId(0) };
+        if let Some(id) = slots.combined.get(&(font, glyph.0)) {
+            return GlyphId(*id);
+        }
+        let Ok(id) = u16::try_from(self.offset as usize + slots.sources.len()) else {
+            return GlyphId(0);
         };
-        let offset = primary.glyph_count() as u32;
-        FontArc::new(Self { primary, fallback, offset, scale })
+        slots.sources.push((font, glyph.0));
+        slots.combined.insert((font, glyph.0), id);
+        GlyphId(id)
     }
+}
 
-    /// The fallback glyph behind `id`, if it is one.
-    fn fallback_id(&self, id: GlyphId) -> Option<GlyphId> {
-        (id.0 as u32 >= self.offset).then(|| GlyphId((id.0 as u32 - self.offset) as u16))
-    }
-
-    fn scaled(&self, point: Point) -> Point {
-        Point { x: point.x * self.scale, y: point.y * self.scale }
-    }
+fn scaled_point(point: Point, scale: f32) -> Point {
+    Point { x: point.x * scale, y: point.y * scale }
 }
 
 impl Font for FallbackFont {
@@ -491,77 +550,83 @@ impl Font for FallbackFont {
         if id.0 != 0 {
             return id;
         }
-        let id = self.fallback.glyph_id(c);
-        match u16::try_from(self.offset + id.0 as u32) {
-            Ok(combined) if id.0 != 0 => GlyphId(combined),
-            _ => GlyphId(0),
+        for (index, (fallback, _)) in self.fallbacks.iter().enumerate() {
+            let id = fallback.glyph_id(c);
+            if id.0 != 0 {
+                return self.combined_id(index, id);
+            }
         }
+        GlyphId(0)
     }
     fn h_advance_unscaled(&self, id: GlyphId) -> f32 {
         match self.fallback_id(id) {
-            Some(id) => self.fallback.h_advance_unscaled(id) * self.scale,
+            Some((font, scale, id)) => font.h_advance_unscaled(id) * scale,
             None => self.primary.h_advance_unscaled(id),
         }
     }
     fn h_side_bearing_unscaled(&self, id: GlyphId) -> f32 {
         match self.fallback_id(id) {
-            Some(id) => self.fallback.h_side_bearing_unscaled(id) * self.scale,
+            Some((font, scale, id)) => font.h_side_bearing_unscaled(id) * scale,
             None => self.primary.h_side_bearing_unscaled(id),
         }
     }
     fn v_advance_unscaled(&self, id: GlyphId) -> f32 {
         match self.fallback_id(id) {
-            Some(id) => self.fallback.v_advance_unscaled(id) * self.scale,
+            Some((font, scale, id)) => font.v_advance_unscaled(id) * scale,
             None => self.primary.v_advance_unscaled(id),
         }
     }
     fn v_side_bearing_unscaled(&self, id: GlyphId) -> f32 {
         match self.fallback_id(id) {
-            Some(id) => self.fallback.v_side_bearing_unscaled(id) * self.scale,
+            Some((font, scale, id)) => font.v_side_bearing_unscaled(id) * scale,
             None => self.primary.v_side_bearing_unscaled(id),
         }
     }
     fn kern_unscaled(&self, first: GlyphId, second: GlyphId) -> f32 {
         match (self.fallback_id(first), self.fallback_id(second)) {
             (None, None) => self.primary.kern_unscaled(first, second),
-            (Some(first), Some(second)) => self.fallback.kern_unscaled(first, second) * self.scale,
+            (Some((a, scale, first)), Some((b, _, second))) if std::ptr::eq(a, b) => {
+                a.kern_unscaled(first, second) * scale
+            }
             _ => 0.0,
         }
     }
     fn outline(&self, id: GlyphId) -> Option<Outline> {
-        let Some(id) = self.fallback_id(id) else {
+        let Some((font, scale, id)) = self.fallback_id(id) else {
             return self.primary.outline(id);
         };
-        let outline = self.fallback.outline(id)?;
+        let outline = font.outline(id)?;
+        let scaled = |point| scaled_point(point, scale);
         Some(Outline {
-            bounds: Rect { min: self.scaled(outline.bounds.min), max: self.scaled(outline.bounds.max) },
+            bounds: Rect { min: scaled(outline.bounds.min), max: scaled(outline.bounds.max) },
             curves: outline
                 .curves
                 .into_iter()
                 .map(|curve| match curve {
-                    OutlineCurve::Line(a, b) => OutlineCurve::Line(self.scaled(a), self.scaled(b)),
+                    OutlineCurve::Line(a, b) => OutlineCurve::Line(scaled(a), scaled(b)),
                     OutlineCurve::Quad(a, b, c) => {
-                        OutlineCurve::Quad(self.scaled(a), self.scaled(b), self.scaled(c))
+                        OutlineCurve::Quad(scaled(a), scaled(b), scaled(c))
                     }
                     OutlineCurve::Cubic(a, b, c, d) => OutlineCurve::Cubic(
-                        self.scaled(a),
-                        self.scaled(b),
-                        self.scaled(c),
-                        self.scaled(d),
+                        scaled(a),
+                        scaled(b),
+                        scaled(c),
+                        scaled(d),
                     ),
                 })
                 .collect(),
         })
     }
     fn glyph_count(&self) -> usize {
-        (self.offset as usize + self.fallback.glyph_count()).min(u16::MAX as usize + 1)
+        // Fallback glyphs take the ids after the primary's as they are used.
+        u16::MAX as usize + 1
     }
     fn codepoint_ids(&self) -> ab_glyph::CodepointIdIter<'_> {
         self.primary.codepoint_ids()
     }
     fn glyph_raster_image2(&self, id: GlyphId, pixel_size: u16) -> Option<v2::GlyphImage<'_>> {
         match self.fallback_id(id) {
-            Some(id) => self.fallback.glyph_raster_image2(id, pixel_size),
+            Some((font, _, id)) => font.glyph_raster_image2(id, pixel_size),
             None => self.primary.glyph_raster_image2(id, pixel_size),
         }
     }
@@ -590,17 +655,32 @@ mod tests {
 
         let wrapper = FallbackFont {
             primary: system.clone(),
-            fallback: system.clone(),
+            fallbacks: vec![(system.clone(), 0.5)],
             offset: 0,
-            scale: 0.5,
+            slots: Default::default(),
         };
         // With offset 0 every glyph is a fallback glyph at half size.
-        let id = system.glyph_id('中');
-        assert_eq!(wrapper.h_advance_unscaled(id), system.h_advance_unscaled(id) * 0.5);
+        let original_id = system.glyph_id('中');
+        let id = wrapper.combined_id(0, original_id);
+        assert_eq!(wrapper.combined_id(0, original_id), id);
+        assert_eq!(wrapper.h_advance_unscaled(id), system.h_advance_unscaled(original_id) * 0.5);
         let outline = wrapper.outline(id).unwrap();
-        let original = system.outline(id).unwrap();
+        let original = system.outline(original_id).unwrap();
         assert_eq!(outline.bounds.max.x, original.bounds.max.x * 0.5);
         assert_eq!(outline.curves.len(), original.curves.len());
+
+        // A primary whose glyphs fill the 16-bit range still reaches a
+        // fallback glyph: ids are handed out as they are asked for.
+        let full = FallbackFont {
+            primary: system.clone(),
+            fallbacks: vec![(system.clone(), 1.0)],
+            offset: u16::MAX as u32,
+            slots: Default::default(),
+        };
+        let first = full.combined_id(0, original_id);
+        assert_eq!(first, GlyphId(u16::MAX));
+        assert_eq!(full.outline(first).unwrap().curves.len(), original.curves.len());
+        assert_eq!(full.combined_id(0, system.glyph_id('A')), GlyphId(0));
     }
 
     #[test]

@@ -939,7 +939,7 @@ impl<'w> Renderer<'w> {
                     clip,
                     ..
                 } => {
-                    FontProvider::require_coverage(&self.font, &text)?;
+                    FontProvider::warn_missing_coverage(&self.font, &text);
                     let key = TextCacheKey::new(&text, size, line_height, color, &styles, glow);
                     active_text_keys.insert(key.clone());
                     let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {

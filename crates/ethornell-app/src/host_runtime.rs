@@ -93,9 +93,10 @@ pub struct HostConfig {
     /// precedence over `font_path`.
     pub font_data: Option<Vec<u8>>,
     pub font_face_index: u32,
-    /// A font file and face for the characters the text font lacks (see
-    /// `FallbackFont`), e.g. the host's font behind a game's own font.
-    pub fallback_font: Option<(PathBuf, u32)>,
+    /// Font files and faces for the characters the text font lacks (see
+    /// `FallbackFont`), in order, e.g. the host's fonts behind a game's own
+    /// font.
+    pub fallback_fonts: Vec<(PathBuf, u32)>,
     pub gbk: bool,
     pub backend: u32,
     pub strict: bool,
@@ -273,12 +274,15 @@ impl HostRuntime {
                 }
             }
         };
-        let font = match &config.fallback_font {
-            Some((path, face)) => ethornell_render::FallbackFont::new(
-                font,
-                ethornell_render::FontProvider::load_file(path, *face)?,
-            ),
-            None => font,
+        let font = if config.fallback_fonts.is_empty() {
+            font
+        } else {
+            let fallbacks = config
+                .fallback_fonts
+                .iter()
+                .map(|(path, face)| ethornell_render::FontProvider::load_file(path, *face))
+                .collect::<Result<Vec<_>>>()?;
+            ethornell_render::FallbackFont::with_fallbacks(font, fallbacks)
         };
         #[cfg_attr(not(fd_policy), allow(unused_mut))]
         let mut manager = policy.open_manager()?;
@@ -1250,7 +1254,7 @@ mod tests {
                 font_path: None,
                 font_data: None,
                 font_face_index: 0,
-                fallback_font: None,
+                fallback_fonts: Vec::new(),
                 gbk: false,
                 backend: 0,
                 strict: false,
@@ -1350,7 +1354,7 @@ mod tests {
                 font_path: None,
                 font_data: None,
                 font_face_index: 0,
-                fallback_font: None,
+                fallback_fonts: Vec::new(),
                 gbk: true,
                 backend: 0,
                 strict: false,
@@ -1611,7 +1615,7 @@ mod tests {
             font_path: None,
             font_data: None,
             font_face_index: 0,
-            fallback_font: None,
+            fallback_fonts: Vec::new(),
             gbk: true,
             backend: 0,
             strict: false,
@@ -1658,7 +1662,7 @@ mod tests {
                 font_path: None,
                 font_data: None,
                 font_face_index: 0,
-                fallback_font: None,
+                fallback_fonts: Vec::new(),
                 gbk: true,
                 backend: 0,
                 strict: false,

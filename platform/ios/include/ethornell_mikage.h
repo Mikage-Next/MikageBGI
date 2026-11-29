@@ -26,6 +26,10 @@ int32_t ethornell_mikage_set_launcher(const char *name);
  * game's own font as config font_path, the host's font behind it. NULL or ""
  * clears it; create uses it once. Returns 0, or a negative ABI status. */
 int32_t ethornell_mikage_set_fallback_font(const char *path, uint32_t face);
+/* One more font behind those set so far, for the characters they all lack
+ * (Hiragino Sans behind PingFang behind a patch font). NULL or "" does
+ * nothing. Returns 0, or a negative ABI status. */
+int32_t ethornell_mikage_add_fallback_font(const char *path, uint32_t face);
 #ifdef __cplusplus
 }
 #endif

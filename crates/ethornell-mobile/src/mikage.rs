@@ -1,7 +1,7 @@
 //! Calls added for the Mikage player (Mikage-Next/Mikage-Next), next to the
 //! host ABI. They don't change any ABI v1 behaviour.
 //!
-//! `ethornell_mikage_set_fallback_font` puts a second font behind the
+//! `ethornell_mikage_set_fallback_font` (and `_add_fallback_font`) put fonts behind the
 //! config's font (`FallbackFont`), for a game's own font.
 //!
 //! `ethornell_mikage_set_launcher` starts the next session with a patch's
@@ -110,29 +110,50 @@ pub unsafe extern "C" fn ethornell_mikage_set_log_callback(
 
 thread_local! {
     static LAUNCHER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    static FALLBACK_FONT: std::cell::RefCell<Option<(std::path::PathBuf, u32)>> =
-        const { std::cell::RefCell::new(None) };
+    static FALLBACK_FONTS: std::cell::RefCell<Vec<(std::path::PathBuf, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A font file and face for the next `ethornell_ios_create` on this thread
 /// that draws the characters the config's font lacks: with a game's own
 /// font as the config font, the host's font behind it. NULL or empty
-/// clears it; create uses it once. Status 0, or a negative error.
+/// clears it, and any added with `ethornell_mikage_add_fallback_font`;
+/// create uses them once. Status 0, or a negative error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ethornell_mikage_set_fallback_font(path: *const c_char, face: u32) -> i32 {
-    let path = (!path.is_null())
-        .then(|| unsafe { std::ffi::CStr::from_ptr(path) }.to_str().map(str::to_owned));
-    let font = match path {
-        Some(Ok(path)) => Some(path).filter(|path| !path.is_empty()).map(|path| (path.into(), face)),
-        Some(Err(_)) => return super::fail(super::ARG, "font path is not UTF-8"),
-        None => None,
+    let font = match unsafe { fallback_path(path, face) } {
+        Ok(font) => font,
+        Err(status) => return status,
     };
-    FALLBACK_FONT.with(|fallback| *fallback.borrow_mut() = font);
+    FALLBACK_FONTS.with(|fallback| *fallback.borrow_mut() = font.into_iter().collect());
     0
 }
 
-pub(crate) fn take_fallback_font() -> Option<(std::path::PathBuf, u32)> {
-    FALLBACK_FONT.with(|fallback| fallback.borrow_mut().take())
+/// One more font behind those set so far, for what they all lack (PingFang
+/// behind a patch font, Hiragino Sans behind PingFang). NULL or empty does
+/// nothing. Status 0, or a negative error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ethornell_mikage_add_fallback_font(path: *const c_char, face: u32) -> i32 {
+    let font = match unsafe { fallback_path(path, face) } {
+        Ok(font) => font,
+        Err(status) => return status,
+    };
+    FALLBACK_FONTS.with(|fallback| fallback.borrow_mut().extend(font));
+    0
+}
+
+unsafe fn fallback_path(path: *const c_char, face: u32) -> Result<Option<(std::path::PathBuf, u32)>, i32> {
+    let path = (!path.is_null())
+        .then(|| unsafe { std::ffi::CStr::from_ptr(path) }.to_str().map(str::to_owned));
+    match path {
+        Some(Ok(path)) => Ok(Some(path).filter(|path| !path.is_empty()).map(|path| (path.into(), face))),
+        Some(Err(_)) => Err(super::fail(super::ARG, "font path is not UTF-8")),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn take_fallback_fonts() -> Vec<(std::path::PathBuf, u32)> {
+    FALLBACK_FONTS.with(|fallback| std::mem::take(&mut *fallback.borrow_mut()))
 }
 
 /// The launcher executable for the next `ethornell_ios_create` on this

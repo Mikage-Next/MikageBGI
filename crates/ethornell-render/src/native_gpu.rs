@@ -473,7 +473,7 @@ impl Renderer<'_> {
                 z,
             } = c
             {
-                FontProvider::require_coverage(&self.font, &text)?;
+                FontProvider::warn_missing_coverage(&self.font, &text);
                 let key = TextKey {
                     text: text.clone(),
                     size: size.to_bits(),
