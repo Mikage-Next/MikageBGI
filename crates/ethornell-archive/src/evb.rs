@@ -615,6 +615,10 @@ mod tests {
         assert_eq!(entry.archive_path, root.join("BGI-CHS.exe"));
         assert_eq!(manager.read_by_entry_decoded(&entry).unwrap(), b"hello");
         assert_eq!(manager.decoded_size_by_entry(&entry).unwrap(), 5);
+        // Image loads read into a reused buffer (Subahibi HD CHS dialogs).
+        let mut into = b"stale".to_vec();
+        manager.read_by_entry_decoded_into(&entry, &mut into).unwrap();
+        assert_eq!(into, b"hello");
         assert_eq!(
             manager.find("ipl._bp").unwrap().archive_path,
             root.join("BGI-CHS.exe")

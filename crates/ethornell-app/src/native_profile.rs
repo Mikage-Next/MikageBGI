@@ -544,8 +544,16 @@ pub(super) fn apply(manager: &ResourceManager, profile: &mut NativeRuntimeProfil
         };
         let Some(bytes) = bytes else { continue };
         remaining = remaining.saturating_sub(bytes.len() as u64);
-        let Some(caps) = inspect(&bytes)? else {
-            continue;
+        // A folder can hold an executable we cannot read, such as a fan
+        // patch's protector-packed exe beside the stock BGI.exe (Sakura no
+        // Uta). Judge the game by the executables that do inspect.
+        let caps = match inspect(&bytes) {
+            Ok(Some(caps)) => caps,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(%name, %error, "skipping an executable whose BGI configuration does not read");
+                continue;
+            }
         };
         if detected.is_some_and(|previous| previous != caps) {
             return Err(unsupported("conflicting native executable configurations"));

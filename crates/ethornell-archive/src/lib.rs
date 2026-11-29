@@ -760,6 +760,22 @@ impl ResourceManager {
         entry: &ResourceEntry,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        // BGIPatch replacements and the launcher's packed files live in no
+        // indexed archive: serve them as read_by_entry_decoded does.
+        if self.inner.patch_package.is_some() || self.inner.overlay.is_some() {
+            let replaced = match self.patch_decoded(&entry.entry_name) {
+                Some(bytes) => Some(bytes?),
+                None => match self.read_overlay(entry) {
+                    Some(raw) => Some(decode_payload_owned(&entry.entry_name, raw?, &self.inner.limits)?),
+                    None => None,
+                },
+            };
+            if let Some(bytes) = replaced {
+                out.clear();
+                out.extend_from_slice(&bytes);
+                return Ok(());
+            }
+        }
         let archive_index = self.archive_index_for_path(&entry.archive_path)?;
         let key = normalize_resource_name(&entry.entry_name);
         let candidates = self.inner.by_name.get(&key).ok_or_else(|| {
