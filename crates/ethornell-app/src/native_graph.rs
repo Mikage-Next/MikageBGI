@@ -8,6 +8,41 @@ const GRAPH90_CLASS_SPRITE: i32 = 1;
 const GRAPH90_CLASS_FILTER: i32 = 2;
 const GRAPH90_CLASS_MAP: i32 = 3;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackfResourceSig {
+    key: String,
+    revision: u64,
+    rect_bits: [u32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BackfModeSig {
+    MaskedFormat1 {
+        mask: Option<BackfResourceSig>,
+        primary_x: i32,
+        primary_y: i32,
+        mask_parameter: i32,
+        transparency: i32,
+        extra_control: i32,
+    },
+    MaskedOtherFormat,
+    Sentinel {
+        sentinel: i32,
+        transparency: i32,
+    },
+    OpaqueView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackfPrimaryCache {
+    primary: BackfResourceSig,
+    primary_format: i32,
+    mode: BackfModeSig,
+    width: u32,
+    height: u32,
+    rgb_preserved: bool,
+}
+
 impl RuntimeTraceApi {
     fn graph90_source_args(stack: &mut Vec<ethornell_vm::Value>, count: usize) -> Vec<i32> {
         let mut values = pop_args(stack, count)
@@ -149,14 +184,9 @@ impl RuntimeTraceApi {
         self.native_sprite_masks.remove(&object);
         self.native_mode6_rasters.remove(&object);
         self.native_projection_mips.remove(&object);
-        if matches!(mode, 5 | 6) {
-            let p = self.graph_object_properties.entry(object).or_default();
-            p.properties.retain(|key, _| {
-                !matches!(
-                    *key,
-                    0x40 | 0x41 | 0x42 | 0x43 | 0x80 | 0x81 | 0x82 | 0x83 | 0x8f
-                )
-            });
+        if matches!(mode,5|6) {
+            let p=self.graph_object_properties.entry(object).or_default();
+            p.properties.retain(|key,_|!matches!(*key,0x40|0x41|0x42|0x43|0x80|0x81|0x82|0x83|0x8f));
             p.named_properties.remove("mode6-transition-current");
         }
         self.graph90_set_mode(object, mode);
@@ -289,13 +319,12 @@ impl RuntimeTraceApi {
             let _ = self.graph90_refresh_backf_primary(object);
             self.refresh_sprite_mask(object);
             self.sync_native_effector_parameters(object);
-            if self.graph90_background_class(object) == Some(NativeBackgroundClass::BackMl) {
-                self.refresh_native_backml();
-            }
+            if self.graph90_background_class(object)==Some(NativeBackgroundClass::BackMl){self.refresh_native_backml();}
         }
         for object in geometry_refresh {
             let _ = self.graph90_resync_fixed_sprite_geometry(object);
         }
+
     }
 
     fn graph90_set_alpha_multiplier_recursive(&mut self, object: i32, multiplier: i32) {
@@ -396,14 +425,10 @@ impl RuntimeTraceApi {
         // sub_41B1D0 with its update flag set: sub_41C130 rewrites the
         // parent's member record for this object (CDspObj+0x11C parent,
         // record list at +0x12C) to the new offset from the parent.
-        let relink = self
-            .graph_native_owners
-            .get(&object)
-            .copied()
-            .and_then(|parent| {
-                let (parent_x, parent_y) = self.graph_native_base_position(parent)?;
-                Some((parent, (x.wrapping_sub(parent_x), y.wrapping_sub(parent_y))))
-            });
+        let relink = self.graph_native_owners.get(&object).copied().and_then(|parent| {
+            let (parent_x, parent_y) = self.graph_native_base_position(parent)?;
+            Some((parent, (x.wrapping_sub(parent_x), y.wrapping_sub(parent_y))))
+        });
         let mut pending = vec![(object, x, y, relink.map(|(_, offset)| offset))];
         if let Some((parent, offset)) = relink {
             self.graph90_set_child_link_offset(parent, object, offset);
@@ -475,9 +500,9 @@ impl RuntimeTraceApi {
                         properties.native.fixed_position_y_16_16 = y;
                         self.graph91_multilayer_background.object_x_16_16 = x;
                         self.graph91_multilayer_background.object_y_16_16 = y;
-                        let index = self.graph91_multilayer_background.selected_layer;
-                        self.graph91_multilayer_background.layers[index].x_16_16 = x;
-                        self.graph91_multilayer_background.layers[index].y_16_16 = y;
+                        let index=self.graph91_multilayer_background.selected_layer;
+                        self.graph91_multilayer_background.layers[index].x_16_16=x;
+                        self.graph91_multilayer_background.layers[index].y_16_16=y;
                         self.graph91_sync_all_multilayer_render_layers();
                     }
                     _ => {}
@@ -930,6 +955,20 @@ impl RuntimeTraceApi {
         }
     }
 
+    fn backf_resource_sig(&self, handle: i32) -> Option<BackfResourceSig> {
+        let (key, rect) = self.resource_image_region(handle)?;
+        Some(BackfResourceSig {
+            key: key.to_string(),
+            revision: self.graph_image_revision(key),
+            rect_bits: [
+                rect.x.to_bits(),
+                rect.y.to_bits(),
+                rect.width.to_bits(),
+                rect.height.to_bits(),
+            ],
+        })
+    }
+
     /// Rebuilds the renderer-facing BackF primary when the target takes a
     /// pixel path that cannot be represented by a single ordinary layer.
     /// The source resource itself is never modified: target generation checks
@@ -938,15 +977,31 @@ impl RuntimeTraceApi {
         &mut self,
         object: i32,
     ) -> std::result::Result<(), String> {
-        let Some(properties) = self.graph_object_properties.get(&object).cloned() else {
-            return Ok(());
-        };
-        let Some(background) = properties.background else {
-            return Ok(());
-        };
-        if background.class != NativeBackgroundClass::BackF {
+        if self.defer_backf_refresh {
+            if !self.deferred_backf_objects.contains(&object) {
+                self.deferred_backf_objects.push(object);
+            }
             return Ok(());
         }
+        let (background, transparency, extra_control) = {
+            let Some(properties) = self.graph_object_properties.get(&object) else {
+                return Ok(());
+            };
+            let Some(background) = properties.background else {
+                return Ok(());
+            };
+            if background.class != NativeBackgroundClass::BackF {
+                return Ok(());
+            }
+            let Some(backf) = background.backf else {
+                return Err("BackF object lost its subclass state".to_string());
+            };
+            (
+                background,
+                properties.transparency_parameter(),
+                Self::graph90_backf_mask_control_value(properties, backf),
+            )
+        };
         let Some(backf) = background.backf else {
             return Err("BackF object lost its subclass state".to_string());
         };
@@ -957,152 +1012,337 @@ impl RuntimeTraceApi {
             crate::native_background::NativeBackgroundPosition::BackFSource { x, y } => (x, y),
             _ => (0, 0),
         };
-        let Some(mut primary_image) = self.graph_bitmap_image(primary) else {
-            // CDspObjBackF configuration is allowed to precede renderer-side
-            // image materialization. Keep the native handle/generation state
-            // and simply defer the draw-facing refresh.
-            self.graph_layers.remove(&object);
-            if let Some(layers) = self.graph_object_layers.get_mut(&object) {
+        let primary_format = self.bitmap_formats.get(&primary).copied().unwrap_or(2);
+        let key = format!("runtime:backf:{object}:primary");
+        let primary_sig = self.backf_resource_sig(primary);
+
+        let clear_backf_layer = |this: &mut Self| {
+            this.backf_primary_cache.remove(&object);
+            this.graph_layers.remove(&object);
+            if let Some(layers) = this.graph_object_layers.get_mut(&object) {
                 layers.remove(&object);
             }
-            return Ok(());
         };
-        let primary_format = self.bitmap_formats.get(&primary).copied().unwrap_or(2);
-        let transparency = properties.transparency_parameter();
 
-        let runtime_image = if let Some((mask, _generation)) = backf.mask_resource_binding {
-            // sub_411B80/sub_411EA0 only execute the mask pixel loop for
-            // target bitmap format 1. A format-2 primary reaches the native
-            // routine but returns without modifying the destination. Preserve
-            // that no-op instead of applying the format-1 mask equation to an
-            // alpha-bearing source.
-            if primary_format != 1 {
-                for pixel in primary_image.rgba.as_chunks_mut::<4>().0 {
-                    pixel[3] = 0;
-                }
-                Some(primary_image)
-            } else {
-                let Some(mask_image) = self.graph_bitmap_image(mask) else {
-                    self.graph_layers.remove(&object);
-                    if let Some(layers) = self.graph_object_layers.get_mut(&object) {
-                        layers.remove(&object);
-                    }
-                    return Ok(());
-                };
-                let extra_control = Self::graph90_backf_mask_control_value(&properties, backf);
-                for y in 0..primary_image.height {
-                    for x in 0..primary_image.width {
-                        let destination_x = x as i32 - primary_x;
-                        let destination_y = y as i32 - primary_y;
-                        let pixel_index = ((y * primary_image.width + x) * 4) as usize;
-                        let weight = if destination_x >= 0
-                            && destination_y >= 0
-                            && destination_x < mask_image.width as i32
-                            && destination_y < mask_image.height as i32
-                        {
-                            let mask_index = ((destination_y as u32 * mask_image.width
-                                + destination_x as u32)
-                                * 4) as usize;
-                            backf_mask_weight(
-                                mask_image.rgba[mask_index + 3],
-                                backf.mask_parameter,
-                                transparency,
-                                extra_control,
-                            )
-                        } else {
-                            0
-                        };
-                        // wgpu exposes UNORM alpha in 0..255 while the target
-                        // compositor works in 0..256. Round to the closest UNORM
-                        // coverage; RGB remains the target primary source.
-                        primary_image.rgba[pixel_index + 3] =
-                            ((u32::from(weight) * 255 + 128) >> 8).min(255) as u8;
-                    }
-                }
-                Some(primary_image)
+        let sync_runtime_layer = |this: &mut Self, width: u32, height: u32, key: String| {
+            if let Some(layer) = this.graph_layers.get_mut(&object) {
+                layer.key = key;
+                layer.src_x = 0.0;
+                layer.src_y = 0.0;
+                layer.width = width as f32;
+                layer.height = height as f32;
             }
-        } else if let Some(NativeBackgroundSecondaryResource::Sentinel(sentinel)) =
-            background.secondary_resource_binding
-        {
-            // The C0/C1 equations below are recovered for target format 1.
-            // Format 2 dispatches to separate alpha-aware routines; keep the
-            // original bitmap there and let graph_draw_items retain the raw
-            // C0/C1 selector rather than applying the wrong format-1 formula.
-            if primary_format != 1 {
-                None
-            } else {
-                // Unmasked sentinel path: 0x7000 (and -1/0x7fff when alpha is
-                // non-zero) uses C0, i.e. source -> black. 0x7001 uses C1,
-                // source -> white. Format-1's fourth byte is not renderer
-                // coverage, so force the generated compatibility texture
-                // opaque after transforming RGB.
+        };
+
+        let runtime_result: Option<(DecodedImage, Option<BackfPrimaryCache>)> =
+            if let Some((mask, _generation)) = backf.mask_resource_binding {
+                if primary_format != 1 {
+                    let mode = BackfModeSig::MaskedOtherFormat;
+                    if let (Some(psig), Some(cached)) =
+                        (primary_sig.as_ref(), self.backf_primary_cache.get(&object))
+                        && cached.primary == *psig
+                        && cached.primary_format == primary_format
+                        && cached.mode == mode
+                        && self.graph_images.contains_key(&key)
+                    {
+                        let (w, h) = (cached.width, cached.height);
+                        sync_runtime_layer(self, w, h, key);
+                        return Ok(());
+                    }
+                    let existing = self.graph_images.remove(&key);
+                    let Some(primary_image) = self.graph_bitmap_pixels(primary) else {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    };
+                    let mut out = match existing {
+                        Some(mut buf)
+                            if buf.width == primary_image.width
+                                && buf.height == primary_image.height
+                                && buf.rgba.len() == primary_image.rgba.len() =>
+                        {
+                            buf.rgba.copy_from_slice(&primary_image.rgba);
+                            buf
+                        }
+                        _ => primary_image.into_owned(),
+                    };
+                    for pixel in out.rgba.as_chunks_mut::<4>().0 {
+                        pixel[3] = 0;
+                    }
+                    let cache_entry = primary_sig.map(|psig| BackfPrimaryCache {
+                        primary: psig,
+                        primary_format,
+                        mode,
+                        width: out.width,
+                        height: out.height,
+                        rgb_preserved: false,
+                    });
+                    Some((out, cache_entry))
+                } else {
+                    let mask_sig = self.backf_resource_sig(mask);
+                    let mode = BackfModeSig::MaskedFormat1 {
+                        mask: mask_sig.clone(),
+                        primary_x,
+                        primary_y,
+                        mask_parameter: backf.mask_parameter,
+                        transparency,
+                        extra_control,
+                    };
+                    if let (Some(psig), Some(cached)) =
+                        (primary_sig.as_ref(), self.backf_primary_cache.get(&object))
+                        && cached.primary == *psig
+                        && cached.primary_format == primary_format
+                        && cached.mode == mode
+                        && mask_sig.is_some()
+                        && self.graph_images.contains_key(&key)
+                    {
+                        let (w, h) = (cached.width, cached.height);
+                        sync_runtime_layer(self, w, h, key);
+                        return Ok(());
+                    }
+                    let rgb_already_baked = match (
+                        primary_sig.as_ref(),
+                        self.backf_primary_cache.get(&object),
+                    ) {
+                        (Some(psig), Some(cached)) => {
+                            cached.rgb_preserved && cached.primary == *psig
+                        }
+                        _ => false,
+                    };
+                    let existing = self.graph_images.remove(&key);
+                    let reuse_rgb = rgb_already_baked
+                        && existing.as_ref().is_some_and(|buf| {
+                            self.resource_image_region(primary).is_some_and(|(_, r)| {
+                                buf.width == r.width as u32 && buf.height == r.height as u32
+                            })
+                        });
+                    let mut out = if reuse_rgb {
+                        existing.expect("checked above")
+                    } else {
+                        let Some(primary_image) = self.graph_bitmap_pixels(primary) else {
+                            clear_backf_layer(self);
+                            return Ok(());
+                        };
+                        match existing {
+                            Some(mut buf)
+                                if buf.width == primary_image.width
+                                    && buf.height == primary_image.height
+                                    && buf.rgba.len() == primary_image.rgba.len() =>
+                            {
+                                buf.rgba.copy_from_slice(&primary_image.rgba);
+                                buf
+                            }
+                            _ => primary_image.into_owned(),
+                        }
+                    };
+                    let Some(mask_image) = self.graph_bitmap_pixels(mask) else {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    };
+                    let mut alpha_lut = [0u8; 256];
+                    for mask_byte in 0..256usize {
+                        let weight = backf_mask_weight(
+                            mask_byte as u8,
+                            backf.mask_parameter,
+                            transparency,
+                            extra_control,
+                        );
+                        alpha_lut[mask_byte] = ((u32::from(weight) * 255 + 128) >> 8).min(255) as u8;
+                    }
+                    let dst_w = out.width as usize;
+                    let dst_h = out.height as usize;
+                    let mask_w = mask_image.width as usize;
+                    let mask_h = mask_image.height as usize;
+                    if primary_x == 0 && primary_y == 0 && mask_w == dst_w && mask_h == dst_h {
+                        let dst_px = out.rgba.as_chunks_mut::<4>().0;
+                        let mask_px = mask_image.rgba.as_chunks::<4>().0;
+                        for (dst, m) in dst_px.iter_mut().zip(mask_px.iter()) {
+                            dst[3] = alpha_lut[usize::from(m[3])];
+                        }
+                    } else {
+                        let dst_px = out.rgba.as_chunks_mut::<4>().0;
+                        let mask_px = mask_image.rgba.as_chunks::<4>().0;
+                        let x_lo = primary_x.clamp(0, dst_w as i32) as usize;
+                        let x_hi = (primary_x.saturating_add(mask_w as i32))
+                            .clamp(x_lo as i32, dst_w as i32)
+                            as usize;
+                        let mask_x_start = (x_lo as i32 - primary_x) as usize;
+                        for y in 0..dst_h {
+                            let dst_row = &mut dst_px[y * dst_w..(y + 1) * dst_w];
+                            let dest_y = y as i32 - primary_y;
+                            if dest_y >= 0 && (dest_y as usize) < mask_h && x_lo < x_hi {
+                                for dst in &mut dst_row[..x_lo] {
+                                    dst[3] = 0;
+                                }
+                                let mask_row =
+                                    &mask_px[(dest_y as usize) * mask_w..(dest_y as usize + 1) * mask_w];
+                                let mask_slice =
+                                    &mask_row[mask_x_start..mask_x_start + (x_hi - x_lo)];
+                                for (dst, m) in dst_row[x_lo..x_hi].iter_mut().zip(mask_slice.iter())
+                                {
+                                    dst[3] = alpha_lut[usize::from(m[3])];
+                                }
+                                for dst in &mut dst_row[x_hi..] {
+                                    dst[3] = 0;
+                                }
+                            } else {
+                                for dst in dst_row {
+                                    dst[3] = 0;
+                                }
+                            }
+                        }
+                    }
+                    let cache_entry = primary_sig.map(|psig| BackfPrimaryCache {
+                        primary: psig,
+                        primary_format,
+                        mode,
+                        width: out.width,
+                        height: out.height,
+                        rgb_preserved: true,
+                    });
+                    Some((out, cache_entry))
+                }
+            } else if let Some(NativeBackgroundSecondaryResource::Sentinel(sentinel)) =
+                background.secondary_resource_binding
+            {
                 let toward_white = sentinel == 0x7001;
                 let needs_black_fade = matches!(sentinel, 0x7000) || transparency != 0;
-                if toward_white || needs_black_fade {
+                if primary_format != 1 || !(toward_white || needs_black_fade) {
+                    if self.graph_bitmap_pixels(primary).is_none() {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    }
+                    None
+                } else {
+                    let mode = BackfModeSig::Sentinel {
+                        sentinel,
+                        transparency,
+                    };
+                    if let (Some(psig), Some(cached)) =
+                        (primary_sig.as_ref(), self.backf_primary_cache.get(&object))
+                        && cached.primary == *psig
+                        && cached.primary_format == primary_format
+                        && cached.mode == mode
+                        && self.graph_images.contains_key(&key)
+                    {
+                        let (w, h) = (cached.width, cached.height);
+                        sync_runtime_layer(self, w, h, key);
+                        return Ok(());
+                    }
+                    let existing = self.graph_images.remove(&key);
+                    let Some(primary_image) = self.graph_bitmap_pixels(primary) else {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    };
                     let inverse = 256 - transparency;
-                    for pixel in primary_image.rgba.as_chunks_mut::<4>().0 {
-                        for channel in &mut pixel[..3] {
-                            let source = i32::from(*channel);
-                            let base = (source * inverse) >> 8;
-                            let bias = if toward_white {
-                                (255 * transparency) >> 8
-                            } else {
-                                0
-                            };
-                            *channel = (base + bias).clamp(0, 255) as u8;
+                    let bias = if toward_white {
+                        (255 * transparency) >> 8
+                    } else {
+                        0
+                    };
+                    let mut rgb_lut = [0u8; 256];
+                    for c in 0..256usize {
+                        rgb_lut[c] = ((((c as i32) * inverse) >> 8) + bias).clamp(0, 255) as u8;
+                    }
+                    let mut out = match existing {
+                        Some(buf)
+                            if buf.width == primary_image.width
+                                && buf.height == primary_image.height
+                                && buf.rgba.len() == primary_image.rgba.len() =>
+                        {
+                            buf
                         }
-                        pixel[3] = 0xff;
+                        _ => DecodedImage {
+                            width: primary_image.width,
+                            height: primary_image.height,
+                            rgba: vec![0; primary_image.rgba.len()],
+                        },
+                    };
+                    let dst_px = out.rgba.as_chunks_mut::<4>().0;
+                    let src_px = primary_image.rgba.as_chunks::<4>().0;
+                    for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
+                        dst[0] = rgb_lut[usize::from(src[0])];
+                        dst[1] = rgb_lut[usize::from(src[1])];
+                        dst[2] = rgb_lut[usize::from(src[2])];
+                        dst[3] = 0xff;
                     }
-                    Some(primary_image)
-                } else {
-                    None
-                }
-            }
-        } else {
-            // Mixed format path: selector 1 with a format-1 primary still
-            // treats the fourth byte as XRGB payload, while the renderer's
-            // unrecovered-selector fallback uses source alpha. Give only that
-            // compatibility fallback an opaque BackF-local source view.
-            let secondary_format = match background.secondary_resource_binding {
-                Some(NativeBackgroundSecondaryResource::Bitmap { handle, .. }) => {
-                    self.bitmap_formats.get(&handle).copied().unwrap_or(2)
-                }
-                _ => 2,
-            };
-            if primary_format == 1 && secondary_format != 1 {
-                let needs_opaque_view = primary_image
-                    .rgba
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|pixel| pixel[3] != 0xff);
-                if needs_opaque_view {
-                    for pixel in primary_image.rgba.as_chunks_mut::<4>().0 {
-                        pixel[3] = 0xff;
-                    }
-                    Some(primary_image)
-                } else {
-                    None
+                    let cache_entry = primary_sig.map(|psig| BackfPrimaryCache {
+                        primary: psig,
+                        primary_format,
+                        mode,
+                        width: out.width,
+                        height: out.height,
+                        rgb_preserved: false,
+                    });
+                    Some((out, cache_entry))
                 }
             } else {
-                None
-            }
-        };
+                let secondary_format = match background.secondary_resource_binding {
+                    Some(NativeBackgroundSecondaryResource::Bitmap { handle, .. }) => {
+                        self.bitmap_formats.get(&handle).copied().unwrap_or(2)
+                    }
+                    _ => 2,
+                };
+                if primary_format == 1 && secondary_format != 1 {
+                    let mode = BackfModeSig::OpaqueView;
+                    if let (Some(psig), Some(cached)) =
+                        (primary_sig.as_ref(), self.backf_primary_cache.get(&object))
+                        && cached.primary == *psig
+                        && cached.primary_format == primary_format
+                        && cached.mode == mode
+                        && self.graph_images.contains_key(&key)
+                    {
+                        let (w, h) = (cached.width, cached.height);
+                        sync_runtime_layer(self, w, h, key);
+                        return Ok(());
+                    }
+                    let Some(primary_image) = self.graph_bitmap_pixels(primary) else {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    };
+                    let needs_opaque_view = primary_image
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[3] != 0xff);
+                    if needs_opaque_view {
+                        let mut out = primary_image.into_owned();
+                        for pixel in out.rgba.as_chunks_mut::<4>().0 {
+                            pixel[3] = 0xff;
+                        }
+                        let cache_entry = primary_sig.map(|psig| BackfPrimaryCache {
+                            primary: psig,
+                            primary_format,
+                            mode,
+                            width: out.width,
+                            height: out.height,
+                            rgb_preserved: false,
+                        });
+                        Some((out, cache_entry))
+                    } else {
+                        None
+                    }
+                } else {
+                    if self.graph_bitmap_pixels(primary).is_none() {
+                        clear_backf_layer(self);
+                        return Ok(());
+                    }
+                    None
+                }
+            };
 
-        if let Some(image) = runtime_image {
+        if let Some((image, cache_entry)) = runtime_result {
             let width = image.width;
             let height = image.height;
-            let key = format!("runtime:backf:{object}:primary");
             self.store_graph_image(key.clone(), image);
-            let Some(layer) = self.graph_layers.get_mut(&object) else {
-                return Ok(());
-            };
-            layer.key = key;
-            layer.src_x = 0.0;
-            layer.src_y = 0.0;
-            layer.width = width as f32;
-            layer.height = height as f32;
+            if let Some(cache_entry) = cache_entry {
+                self.backf_primary_cache.insert(object, cache_entry);
+            } else {
+                self.backf_primary_cache.remove(&object);
+            }
+            sync_runtime_layer(self, width, height, key);
         } else {
+            self.backf_primary_cache.remove(&object);
             // Restore the original primary resource when no special pixel
             // path is active (normal secondary + no mask, or zero-alpha
             // -1/0x7fff sentinel).
@@ -1110,10 +1350,7 @@ impl RuntimeTraceApi {
                 .resource_image_region(primary)
                 .map(|(key, source)| (key.to_string(), source))
             else {
-                self.graph_layers.remove(&object);
-                if let Some(layers) = self.graph_object_layers.get_mut(&object) {
-                    layers.remove(&object);
-                }
+                clear_backf_layer(self);
                 return Ok(());
             };
             let Some(layer) = self.graph_layers.get_mut(&object) else {
@@ -1501,9 +1738,7 @@ impl RuntimeTraceApi {
         // the same primary and cleared secondary as the native sprite.
         self.graph90_record_call(object, selector, &args);
         self.native_projection_mips.remove(&object);
-        if mode == 6 {
-            self.native_mode6_rasters.remove(&object);
-        }
+        if mode==6 {self.native_mode6_rasters.remove(&object);}
         let rebuilt = match mode {
             2 => self.graph90_sync_mode2_primary_layer(&args),
             5 => self.graph90_sync_mode5_primary_layer(&args),
@@ -1696,162 +1931,63 @@ impl RuntimeTraceApi {
         )
     }
 
-    fn graph90_bind_vm_effect(&mut self, object: i32, primary: i32, vector: i32) {
-        let bindings = [primary, vector].map(|bitmap| {
-            (
-                bitmap,
-                self.graph_resources
-                    .get(&bitmap)
-                    .map_or(0, |r| r.generation),
-            )
-        });
-        self.native_vm_effect_bindings.insert(object, bindings);
+    fn graph90_bind_vm_effect(&mut self,object:i32,primary:i32,vector:i32) {
+        let bindings=[primary,vector].map(|bitmap|(bitmap,self.graph_resources.get(&bitmap).map_or(0,|r|r.generation)));
+        self.native_vm_effect_bindings.insert(object,bindings);
     }
 
-    pub(super) fn graph90_set_vm_wave_window(
-        &mut self,
-        object: i32,
-        alpha: i32,
-        offset: i32,
-    ) -> std::result::Result<(), i32> {
+    pub(super) fn graph90_set_vm_wave_window(&mut self, object: i32, alpha: i32, offset: i32) -> std::result::Result<(), i32> {
         let properties = self.graph_object_properties.get(&object).ok_or(254)?;
         let back = self.graph90_background_class(object) == Some(NativeBackgroundClass::BackRpl);
-        if !back && properties.named_properties.get("target-object-mode") != Some(&4) {
-            return Ok(());
-        }
+        if !back && properties.named_properties.get("target-object-mode") != Some(&4) { return Ok(()); }
         let get = |name: &str| properties.named_properties.get(name).copied().unwrap_or(0);
-        let slot = get(if back {
-            "target-record-pointer"
-        } else {
-            "mode4-record-pointer"
-        });
-        let count = get(if back {
-            "target-record-count"
-        } else {
-            "mode4-record-count"
-        });
-        let alpha = if alpha as u32 <= 256 {
-            alpha
-        } else {
-            properties.alpha_parameter()
-        };
-        if self
-            .effects
-            .vm_wave_samples(slot, count, offset, alpha)
-            .is_none()
-        {
-            return Err(254);
-        }
+        let slot = get(if back { "target-record-pointer" } else { "mode4-record-pointer" });
+        let count = get(if back { "target-record-count" } else { "mode4-record-count" });
+        let alpha = if alpha as u32 <= 256 { alpha } else { properties.alpha_parameter() };
+        if self.effects.vm_wave_samples(slot,count,offset,alpha).is_none() { return Err(254); }
         let properties = self.graph_object_properties.get_mut(&object).unwrap();
-        properties.properties.insert(0x100, (alpha, offset));
+        properties.properties.insert(0x100,(alpha,offset));
         properties.set_alpha_parameter(alpha);
         self.graph90_refresh_vm_effect(object).map_err(|_| 254)?;
         Ok(())
     }
 
-    pub(super) fn graph90_refresh_vm_effect(
-        &mut self,
-        object: i32,
-    ) -> std::result::Result<bool, String> {
-        let Some(properties) = self.graph_object_properties.get(&object) else {
-            return Ok(false);
-        };
-        let background =
-            self.graph90_background_class(object) == Some(NativeBackgroundClass::BackRpl);
-        let sprite =
-            !background && properties.named_properties.get("target-object-mode") == Some(&4);
-        if !background && !sprite {
-            return Ok(false);
-        }
+    pub(super) fn graph90_refresh_vm_effect(&mut self, object: i32) -> std::result::Result<bool, String> {
+        let Some(properties) = self.graph_object_properties.get(&object) else { return Ok(false); };
+        let background = self.graph90_background_class(object) == Some(NativeBackgroundClass::BackRpl);
+        let sprite = !background && properties.named_properties.get("target-object-mode") == Some(&4);
+        if !background && !sprite { return Ok(false); }
         let get = |name: &str| properties.named_properties.get(name).copied().unwrap_or(0);
-        let primary = properties
-            .format_resource
-            .ok_or("missing VM primary bitmap")?;
-        let vector = get(if background {
-            "target-auxiliary-resource"
-        } else {
-            "mode4-effect-resource"
-        });
-        let count = get(if background {
-            "target-record-count"
-        } else {
-            "mode4-record-count"
-        });
-        let slot = get(if background {
-            "target-record-pointer"
-        } else {
-            "mode4-record-pointer"
-        });
+        let primary = properties.format_resource.ok_or("missing VM primary bitmap")?;
+        let vector = get(if background { "target-auxiliary-resource" } else { "mode4-effect-resource" });
+        let count = get(if background { "target-record-count" } else { "mode4-record-count" });
+        let slot = get(if background { "target-record-pointer" } else { "mode4-record-pointer" });
         let alpha = properties.alpha_parameter();
         let offset = properties.properties.get(&0x100).map_or(0, |v| v.1);
         let filter = background && properties.properties.get(&255).is_some_and(|v| v.0 != 0);
-        let origin = if background {
-            properties
-                .background
-                .and_then(|b| b.integer_position())
-                .map(|(x, y)| [x, y])
-                .unwrap_or([0, 0])
-        } else {
-            [0, 0]
-        };
-        let source_info = self
-            .query_bitmap_info(primary)
-            .ok_or("missing VM primary bitmap")?;
-        let vector_info = self
-            .query_bitmap_info(vector)
-            .ok_or("missing VM vector bitmap")?;
-        if vector_info.format != 6 {
-            return Err("VM auxiliary bitmap must have format 6".into());
-        }
-        let size = if background {
-            [
-                self.screen_width.max(1) as u32,
-                self.screen_height.max(1) as u32,
-            ]
-        } else {
-            [source_info.width, source_info.height]
-        };
-        if (background && (vector_info.width < size[0] || vector_info.height < size[1]))
-            || (!background && (vector_info.width != size[0] || vector_info.height != size[1]))
-        {
-            return Err("VM vector bitmap dimensions do not match the drawable".into());
-        }
-        let waves = self
-            .effects
-            .vm_wave_samples(slot, count, offset, alpha)
-            .ok_or("VM wave slot is absent or too short")?;
-        let source = self
-            .graph_bitmap_image(primary)
-            .ok_or("missing VM primary pixels")?;
-        let image = self
-            .effects
-            .warp_vector_map(vector, &source, &waves, origin, size, !background, filter)
-            .ok_or("missing VM vector pixels")?;
+        let origin = if background { properties.background.and_then(|b| b.integer_position()).map(|(x,y)| [x,y]).unwrap_or([0,0]) } else { [0,0] };
+        let source_info = self.query_bitmap_info(primary).ok_or("missing VM primary bitmap")?;
+        let vector_info = self.query_bitmap_info(vector).ok_or("missing VM vector bitmap")?;
+        if vector_info.format != 6 { return Err("VM auxiliary bitmap must have format 6".into()); }
+        let size = if background { [self.screen_width.max(1) as u32, self.screen_height.max(1) as u32] } else { [source_info.width,source_info.height] };
+        if (background && (vector_info.width < size[0] || vector_info.height < size[1])) || (!background && (vector_info.width != size[0] || vector_info.height != size[1])) { return Err("VM vector bitmap dimensions do not match the drawable".into()); }
+        let waves = self.effects.vm_wave_samples(slot,count,offset,alpha).ok_or("VM wave slot is absent or too short")?;
+        let source = self.graph_bitmap_image(primary).ok_or("missing VM primary pixels")?;
+        let image = self.effects.warp_vector_map(vector,&source,&waves,origin,size,!background,filter).ok_or("missing VM vector pixels")?;
         let key = format!("runtime:vm-effect:{object}");
-        if self.graph_images.get(&key) == Some(&image)
-            && self.graph_layers.get(&object).is_some_and(|l| l.key == key)
-        {
-            return Ok(true);
-        }
+        if self.graph_images.get(&key) == Some(&image) && self.graph_layers.get(&object).is_some_and(|l| l.key == key) { return Ok(true); }
         let width = image.width as f32;
         let height = image.height as f32;
-        self.store_graph_image(key.clone(), image);
+        self.store_graph_image(key.clone(),image);
         if background {
             let saved = self.graph_object_properties[&object].background;
-            self.graph90_sync_primary_layer(object, primary, 0, 0);
-            self.graph_object_properties
-                .get_mut(&object)
-                .unwrap()
-                .background = saved;
+            self.graph90_sync_primary_layer(object,primary,0,0);
+            self.graph_object_properties.get_mut(&object).unwrap().background = saved;
         }
         if let Some(layer) = self.graph_layers.get_mut(&object) {
-            layer.key = key;
-            layer.src_x = 0.0;
-            layer.src_y = 0.0;
-            layer.width = width;
-            layer.height = height;
+            layer.key=key; layer.src_x=0.0; layer.src_y=0.0; layer.width=width; layer.height=height;
         }
-        self.graph_redraw_requested = Some(false);
+        self.graph_redraw_requested=Some(false);
         Ok(true)
     }
 
@@ -1892,9 +2028,7 @@ impl RuntimeTraceApi {
         args
     }
 
-    fn graph90_sync_mode6_primary_layer(&mut self, args: &[i32]) -> bool {
-        self.sync_mode6_raster(args)
-    }
+    fn graph90_sync_mode6_primary_layer(&mut self,args:&[i32])->bool {self.sync_mode6_raster(args)}
 
     pub(super) fn graph90_mode5_dynamic_state(&self, object: i32) -> NativeMode5DynamicState {
         let Some(properties) = self.graph_object_properties.get(&object) else {
@@ -2008,7 +2142,7 @@ impl RuntimeTraceApi {
         // descriptors and sub_40C0F0 builds the cache at sprite+0x220; the
         // case-5 draw path consumes that cache. Materialize the same logical
         // image before binding the renderer layer.
-        let mode5_cache = if secondary != -1 {
+        if secondary != -1 {
             let primary_format = self.bitmap_formats.get(&mode5.resource_id).copied();
             let secondary_format = self.bitmap_formats.get(&secondary).copied();
             if primary_format != secondary_format || !matches!(primary_format, Some(1 | 2)) {
@@ -2022,138 +2156,137 @@ impl RuntimeTraceApi {
                 );
                 return false;
             }
-            let Some(primary_image) = self.graph_bitmap_image(mode5.resource_id) else {
-                return false;
-            };
-            let Some(secondary_image) = self.graph_bitmap_image(secondary) else {
-                return false;
-            };
-            if (primary_image.width, primary_image.height)
-                != (secondary_image.width, secondary_image.height)
-            {
+            let p_dims = self.resource_image_region(mode5.resource_id).map(|(_, r)| (r.width as u32, r.height as u32));
+            let s_dims = self.resource_image_region(secondary).map(|(_, r)| (r.width as u32, r.height as u32));
+            if p_dims.is_none() || p_dims != s_dims {
                 tracing::warn!(
                     sprite = mode5.node_id,
                     primary = mode5.resource_id,
                     secondary,
-                    primary_size = ?(primary_image.width, primary_image.height),
-                    secondary_size = ?(secondary_image.width, secondary_image.height),
+                    primary_size = ?p_dims,
+                    secondary_size = ?s_dims,
                     "mode-5 dual bitmap dimensions do not match"
                 );
                 return false;
             }
-            let Some(cache_image) = crate::bitmap_blend::crossfade_cache(
-                &primary_image,
-                &secondary_image,
-                primary_format.unwrap_or_default(),
-                transition_value,
-            ) else {
-                return false;
-            };
-            let nonzero_alpha = cache_image
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|pixel| pixel[3] != 0)
-                .count()
-                .min(i32::MAX as usize) as i32;
-            let max_alpha = cache_image
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|pixel| pixel[3])
-                .max()
-                .unwrap_or_default() as i32;
+        }
+
+        let [anchor_x,anchor_y,angle,scale_x,scale_y]=mode5.mode5_transform_parameters(dynamic);
+        let Some(mut prepared)=self.prepare_projected_source(mode5.node_id,mode5.resource_id,secondary,transition_value,scale_x as u32,true) else {
+            self.graph_layers.remove(&mode5.node_id);
+            return false;
+        };
+        let direct_level0_endpoint = secondary != -1
+            && prepared.level == 0
+            && !prepared.deformed
+            && !self.debug_graph
+            && (transition_value == 0 || transition_value == 256);
+        let needs_level0_cache = secondary != -1
+            && !direct_level0_endpoint
+            && ((prepared.level == 0 && !prepared.deformed) || self.debug_graph);
+        let mode5_cache = if needs_level0_cache {
+            let primary_format = self.bitmap_formats.get(&mode5.resource_id).copied().unwrap_or_default();
+            if let Some((pk, _)) = self.resource_image_region(mode5.resource_id).map(|(k, r)| (k.to_string(), r)) {
+                self.ensure_graph_image_materialized(&pk);
+            }
+            if let Some((sk, _)) = self.resource_image_region(secondary).map(|(k, r)| (k.to_string(), r)) {
+                self.ensure_graph_image_materialized(&sk);
+            }
             let cache_key = format!("runtime:sprite-mode5:{}:cache", mode5.node_id);
+            let mut cache_image = self.graph_images.remove(&cache_key).unwrap_or(DecodedImage {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            });
+            let blended = {
+                let Some(primary_image) = self.graph_bitmap_pixels(mode5.resource_id) else {
+                    return false;
+                };
+                let Some(secondary_image) = self.graph_bitmap_pixels(secondary) else {
+                    return false;
+                };
+                crate::bitmap_blend::crossfade_cache_into(
+                    &mut cache_image,
+                    &primary_image,
+                    &secondary_image,
+                    primary_format,
+                    transition_value,
+                )
+            };
+            if !blended {
+                return false;
+            }
+            if self.debug_graph {
+                let mut nonzero_alpha = 0usize;
+                let mut max_alpha = 0u8;
+                for pixel in cache_image.rgba.as_chunks::<4>().0 {
+                    if pixel[3] != 0 {
+                        nonzero_alpha += 1;
+                        max_alpha = max_alpha.max(pixel[3]);
+                    }
+                }
+                let properties = self
+                    .graph_object_properties
+                    .entry(mode5.node_id)
+                    .or_default();
+                properties.named_properties.insert(
+                    "mode5-cache-nonzero-alpha".to_string(),
+                    nonzero_alpha.min(i32::MAX as usize) as i32,
+                );
+                properties
+                    .named_properties
+                    .insert("mode5-cache-max-alpha".to_string(), i32::from(max_alpha));
+            }
             self.store_graph_image(cache_key.clone(), cache_image);
-            let properties = self
-                .graph_object_properties
-                .entry(mode5.node_id)
-                .or_default();
-            properties
-                .named_properties
-                .insert("mode5-cache-nonzero-alpha".to_string(), nonzero_alpha);
-            properties
-                .named_properties
-                .insert("mode5-cache-max-alpha".to_string(), max_alpha);
             Some(cache_key)
         } else {
             None
         };
-
-        let [anchor_x, anchor_y, angle, scale_x, scale_y] =
-            mode5.mode5_transform_parameters(dynamic);
-        let Some(prepared) = self.prepare_projected_source(
-            mode5.node_id,
-            mode5.resource_id,
-            secondary,
-            transition_value,
-            scale_x as u32,
-            true,
-        ) else {
-            self.graph_layers.remove(&mode5.node_id);
-            return false;
-        };
-        let rasterized = if prepared.level > 0 || prepared.deformed {
-            let width = geometry.width as u32;
-            let height = geometry.height as u32;
-            if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 16 * 1024 * 1024
-            {
-                return false;
-            }
-            let mut ax = (anchor_x >> prepared.level).wrapping_add(prepared.anchor_shift);
-            let mut ay = anchor_y >> prepared.level;
-            let sx = scale_x.wrapping_shl(prepared.level);
-            let sy = scale_y.wrapping_shl(prepared.level);
-            let mut temp = sx as u32;
-            let mut n = 1;
-            while temp < 65536 && temp != 0 && n < 32 {
-                let delta = if temp >= 32768 {
-                    (65536 - temp) >> n
-                } else {
-                    32768 >> n
-                };
-                ax = ax.wrapping_add(delta as i32);
-                ay = ay.wrapping_add(delta as i32);
-                temp = temp.wrapping_mul(2);
-                n += 1;
-            }
-            let project = |p: i32| {
-                if mode5.project_position {
-                    ((i64::from(p) * i64::from(mode5.perspective_scale_fixed())) >> 16) as i32
-                } else {
-                    p
-                }
-            };
-            let destination = [
-                (geometry.origin_offset_x as i32)
-                    .wrapping_shl(16)
-                    .wrapping_add(project(mode5.position_x) & 65535),
-                (geometry.origin_offset_y as i32)
-                    .wrapping_shl(16)
-                    .wrapping_add(project(mode5.position_y) & 65535),
-            ];
-            let Some(image) = prepared.image.as_ref() else {
-                return false;
-            };
-            let raster = crate::native_effector::native_inverse_affine(
-                image,
-                [width, height],
-                destination,
-                [ax, ay, angle, sx, sy],
-                mode5.interpolation,
-            );
-            let key = format!("runtime:sprite-mode5-raster:{}", mode5.node_id);
-            self.store_graph_image(key.clone(), raster);
-            Some(key)
+        let vita_gpu_mip = if cfg!(target_os = "vita") && prepared.level > 0 && !prepared.deformed {
+            prepared.image.take().map(|image| {
+                let dims = (image.width, image.height);
+                let cache_key = format!("runtime:sprite-mode5:{}:cache", mode5.node_id);
+                self.store_graph_image(cache_key.clone(), image);
+                (cache_key, dims)
+            })
         } else {
             None
         };
+        let rasterized=if vita_gpu_mip.is_none() && (prepared.level>0 || prepared.deformed) {
+            let width=geometry.width as u32;
+            let height=geometry.height as u32;
+            if width==0 || height==0 || u64::from(width)*u64::from(height)>16*1024*1024 {return false;}
+            let mut ax=(anchor_x >> prepared.level).wrapping_add(prepared.anchor_shift);
+            let mut ay=anchor_y >> prepared.level;
+            let sx=scale_x.wrapping_shl(prepared.level);
+            let sy=scale_y.wrapping_shl(prepared.level);
+            let mut temp=sx as u32;
+            let mut n=1;
+            while temp<65536 && temp!=0 && n<32 {
+                let delta=if temp>=32768 {(65536-temp)>>n} else {32768>>n};
+                ax=ax.wrapping_add(delta as i32);ay=ay.wrapping_add(delta as i32);
+                temp=temp.wrapping_mul(2);n+=1;
+            }
+            let project=|p:i32| if mode5.project_position {((i64::from(p)*i64::from(mode5.perspective_scale_fixed()))>>16) as i32} else {p};
+            let destination=[
+                (geometry.origin_offset_x as i32).wrapping_shl(16).wrapping_add(project(mode5.position_x)&65535),
+                (geometry.origin_offset_y as i32).wrapping_shl(16).wrapping_add(project(mode5.position_y)&65535),
+            ];
+            let Some(image) = prepared.image.as_ref() else { return false; };
+            let raster=crate::native_effector::native_inverse_affine(image,[width,height],destination,[ax,ay,angle,sx,sy],mode5.interpolation);
+            let key=format!("runtime:sprite-mode5-raster:{}",mode5.node_id);
+            self.store_graph_image(key.clone(),raster);
+            Some(key)
+        }else{None};
 
+        let display_resource = if direct_level0_endpoint && transition_value == 256 {
+            secondary
+        } else {
+            mode5.resource_id
+        };
         let synced = self.graph90_sync_sprite_primary_layer(
             mode5.node_id,
-            mode5.resource_id,
+            display_resource,
             Some((geometry.x, geometry.y)),
         );
         if synced {
@@ -2165,23 +2298,31 @@ impl RuntimeTraceApi {
                 },
             );
             if let Some(layer) = self.graph_layers.get_mut(&mode5.node_id) {
-                if let Some(cache_key) = mode5_cache {
+                if let Some((cache_key, (mw, mh))) = vita_gpu_mip {
                     layer.key = cache_key;
                     layer.src_x = 0.0;
                     layer.src_y = 0.0;
+                    layer.width = mw as f32;
+                    layer.height = mh as f32;
+                    layer.scale_x = geometry.width / (mw.max(1) as f32);
+                    layer.scale_y = geometry.height / (mh.max(1) as f32);
+                } else {
+                    if let Some(cache_key) = mode5_cache {
+                        layer.key = cache_key;
+                        layer.src_x = 0.0;
+                        layer.src_y = 0.0;
+                    }
+                    layer.scale_x = geometry.width / source.width.max(1.0);
+                    layer.scale_y = geometry.height / source.height.max(1.0);
                 }
-                layer.scale_x = geometry.width / source.width.max(1.0);
-                layer.scale_y = geometry.height / source.height.max(1.0);
                 layer.rotation_degrees = geometry.rotation_degrees;
-                if let Some(key) = rasterized {
-                    layer.key = key;
-                    layer.width = geometry.width;
-                    layer.height = geometry.height;
-                    layer.src_x = 0.;
-                    layer.src_y = 0.;
-                    layer.scale_x = 1.;
-                    layer.scale_y = 1.;
-                    layer.rotation_degrees = 0.;
+                if let Some(key)=rasterized {
+                    layer.key=key;
+                    layer.width=geometry.width;
+                    layer.height=geometry.height;
+                    layer.src_x=0.;layer.src_y=0.;
+                    layer.scale_x=1.;layer.scale_y=1.;
+                    layer.rotation_degrees=0.;
                 }
                 // Graph91:37/36 (+0x5C..+0x64 / +0x6C..+0x74) were
                 // consumed by sub_41B4C0 before projection. Graph90:37/36 are
@@ -2315,23 +2456,16 @@ impl RuntimeTraceApi {
     /// Sprite [148] / [151]: the base rotation that Graph91:38 parameter
     /// 0x41 reports when property 0x41 never replaced it.
     pub(crate) fn graph90_sprite_base_rotation(&self, object: i32) -> Option<i32> {
-        let (selector, count, index) = match self.graph90_sprite_mode(object)? {
-            2 => (0x59, 13, 6),
-            5 => (0x5C, 17, 10),
-            6 => (0x5D, 20, 12),
-            _ => return None,
-        };
-        self.graph90_recorded_source_args(object, selector, count)?
-            .get(index)
-            .copied()
+        let (selector,count,index)=match self.graph90_sprite_mode(object)? {2=>(0x59,13,6),5=>(0x5C,17,10),6=>(0x5D,20,12),_=>return None};
+        self.graph90_recorded_source_args(object,selector,count)?.get(index).copied()
     }
 
     /// Graph91:38 parameter 0x10000000 for a mode-5 sprite (sub_4296C0).
     pub(crate) fn graph90_sprite_transform_parameters(&self, object: i32) -> Option<Vec<i32>> {
-        if self.graph90_sprite_mode(object) == Some(6) {
-            let args = self.graph90_recorded_source_args(object, 0x5D, 20)?;
-            let p = self.mode6_transform_parameters(&args)?;
-            return Some(vec![p[0], p[1], p[4], p[5], p[6]]);
+        if self.graph90_sprite_mode(object)==Some(6) {
+            let args=self.graph90_recorded_source_args(object,0x5D,20)?;
+            let p=self.mode6_transform_parameters(&args)?;
+            return Some(vec![p[0],p[1],p[4],p[5],p[6]]);
         }
         let (mode5, dynamic, _) = self.graph90_mode5_projection(object)?;
         Some(mode5.mode5_transform_parameters(dynamic).to_vec())
@@ -2339,12 +2473,9 @@ impl RuntimeTraceApi {
 
     /// Sprite [181]/[182]: the projected raster size from sub_4291E0.
     pub(crate) fn graph90_sprite_projected_extent(&self, object: i32) -> Option<(i32, i32)> {
-        if self.graph90_sprite_mode(object) == Some(6) {
-            let p = &self.graph_object_properties.get(&object)?.named_properties;
-            return Some((
-                *p.get("mode6-projected-width")?,
-                *p.get("mode6-projected-height")?,
-            ));
+        if self.graph90_sprite_mode(object)==Some(6) {
+            let p=&self.graph_object_properties.get(&object)?.named_properties;
+            return Some((*p.get("mode6-projected-width")?,*p.get("mode6-projected-height")?));
         }
         let (_, _, geometry) = self.graph90_mode5_projection(object)?;
         Some((geometry.width as i32, geometry.height as i32))
@@ -2396,6 +2527,12 @@ impl RuntimeTraceApi {
         args[2] = y;
         args[3] = z;
         if mode == 5 {
+            if self.defer_mode5_resync {
+                if !self.deferred_mode5_objects.contains(&object) {
+                    self.deferred_mode5_objects.push(object);
+                }
+                return true;
+            }
             self.graph90_sync_mode5_primary_layer(&args)
         } else {
             self.graph90_sync_mode6_primary_layer(&args)
@@ -2491,17 +2628,9 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::None
             }
             (0x90, 0x19..=0x1D) => {
-                let count = match id {
-                    0x19 => 7,
-                    0x1A => 6,
-                    0x1B | 0x1D => 4,
-                    0x1C => 10,
-                    _ => unreachable!(),
-                };
-                let args = Self::graph90_source_args(stack, count);
-                if let Err(error) = self.execute_bitmap_transform(0x90, id, &args) {
-                    return Some(Err(error));
-                }
+                let count=match id {0x19=>7,0x1A=>6,0x1B|0x1D=>4,0x1C=>10,_=>unreachable!()};
+                let args=Self::graph90_source_args(stack,count);
+                if let Err(error)=self.execute_bitmap_transform(0x90,id,&args) {return Some(Err(error));}
                 ethornell_vm::Value::None
             }
             (0x90, 0x21) => {
@@ -2868,9 +2997,7 @@ impl RuntimeTraceApi {
                         } else if reason.starts_with("secondary") {
                             format!("指定されたビットマップ [ {secondary} ] は存在しません")
                         } else if reason.contains("expected format 3") {
-                            format!(
-                                "指定されたビットマップ [ {mask} ] はグレイスケールではありません"
-                            )
+                            format!("指定されたビットマップ [ {mask} ] はグレイスケールではありません")
                         } else {
                             format!("指定されたビットマップ [ {mask} ] は存在しません")
                         };
@@ -2924,9 +3051,7 @@ impl RuntimeTraceApi {
                         .named_properties
                         .insert("target-extension-0x154".to_string(), args[4]);
                 }
-                if let Err(error) = self.configure_background_effect(id, &args, &[]) {
-                    return Some(Err(error));
-                }
+                if let Err(error)=self.configure_background_effect(id,&args,&[]) {return Some(Err(error));}
                 self.graph90_record_call(object, id, &args);
                 ethornell_vm::Value::None
             }
@@ -2942,9 +3067,7 @@ impl RuntimeTraceApi {
                         .or_default()
                         .format_resource = Some(args[0]);
                 }
-                if let Err(error) = self.configure_background_effect(id, &args, &[]) {
-                    return Some(Err(error));
-                }
+                if let Err(error)=self.configure_background_effect(id,&args,&[]) {return Some(Err(error));}
                 self.graph90_record_call(object, id, &args);
                 ethornell_vm::Value::None
             }
@@ -2972,16 +3095,13 @@ impl RuntimeTraceApi {
                         .named_properties
                         .insert("target-record-pointer".to_string(), args[3]);
                 }
-                self.graph90_bind_vm_effect(object, args[0], args[1]);
+                self.graph90_bind_vm_effect(object,args[0],args[1]);
                 if let Err(reason) = self.graph90_refresh_vm_effect(object) {
                     // sub_462740's codes in the target's texts.
                     let message = if reason.contains("primary") {
                         format!("指定されたビットマップ [ {} ] は存在しません", args[0])
                     } else if reason == "missing VM vector bitmap" {
-                        format!(
-                            "指定されたベクトル＆ディスタンスマップ [ {} ] は存在しません",
-                            args[1]
-                        )
+                        format!("指定されたベクトル＆ディスタンスマップ [ {} ] は存在しません", args[1])
                     } else if reason.contains("vector") || reason.contains("auxiliary") {
                         format!(
                             "指定されたビットマップ [ {} ] はベクトル＆ディスタンスマップではない、或いはスクリーンサイズとピクセル数が一致していません",
@@ -3016,9 +3136,7 @@ impl RuntimeTraceApi {
                         .named_properties
                         .insert("target-height".to_string(), args[4]);
                 }
-                if let Err(error) = self.configure_background_effect(id, &args, &[]) {
-                    return Some(Err(error));
-                }
+                if let Err(error)=self.configure_background_effect(id,&args,&[]) {return Some(Err(error));}
                 self.graph90_record_call(object, id, &args);
                 ethornell_vm::Value::None
             }
@@ -3036,9 +3154,7 @@ impl RuntimeTraceApi {
                         .named_properties
                         .insert("target-height".to_string(), args[2]);
                 }
-                if let Err(error) = self.configure_background_effect(id, &args, &[]) {
-                    return Some(Err(error));
-                }
+                if let Err(error)=self.configure_background_effect(id,&args,&[]) {return Some(Err(error));}
                 self.graph90_record_call(object, id, &args);
                 ethornell_vm::Value::None
             }
@@ -3060,9 +3176,7 @@ impl RuntimeTraceApi {
                         .named_properties
                         .insert("target-source-flag".to_string(), args[4]);
                 }
-                if let Err(error) = self.configure_background_effect(id, &args, &[]) {
-                    return Some(Err(error));
-                }
+                if let Err(error)=self.configure_background_effect(id,&args,&[]) {return Some(Err(error));}
                 self.graph90_record_call(object, id, &args);
                 ethornell_vm::Value::None
             }
@@ -3152,9 +3266,7 @@ impl RuntimeTraceApi {
                     GRAPH90_CLASS_SPRITE,
                 );
                 if !released {
-                    return Some(Err(ethornell_vm::VmError::Runtime(
-                        "無効なスプライトハンドルが指定されました".to_string(),
-                    )));
+                    return Some(Err(ethornell_vm::VmError::Runtime("無効なスプライトハンドルが指定されました".to_string())));
                 }
                 self.display_changes += 1;
                 tracing::debug!(handle, "GraphReleaseSpriteObject");
@@ -3173,15 +3285,9 @@ impl RuntimeTraceApi {
                         "Graph90:53 expected five arguments".into(),
                     )));
                 };
-                if !self.graph90_object_matches(
-                    handle,
-                    GRAPH90_SPRITE_TAG,
-                    512,
-                    GRAPH90_CLASS_SPRITE,
-                ) {
-                    return Some(Err(ethornell_vm::VmError::Runtime(
-                        "無効なスプライトハンドルが指定されました".to_string(),
-                    )));
+                if !self.graph90_object_matches(handle, GRAPH90_SPRITE_TAG, 512, GRAPH90_CLASS_SPRITE)
+                {
+                    return Some(Err(ethornell_vm::VmError::Runtime("無効なスプライトハンドルが指定されました".to_string())));
                 }
                 let mode = self
                     .graph_object_properties
@@ -3195,7 +3301,7 @@ impl RuntimeTraceApi {
                     ))));
                 }
                 if matches!(mode, 5 | 6) {
-                    self.invalidate_projected_mips(handle, [_x, _y, width, height]);
+                    self.invalidate_projected_mips(handle, [_x,_y,width,height]);
                     let _ = self.graph90_resync_fixed_sprite_geometry(handle);
                 }
                 self.graph_redraw_requested = Some(false);
@@ -3206,12 +3312,7 @@ impl RuntimeTraceApi {
                 let args = Self::graph90_source_args(stack, 2);
                 // sub_47CCF0 -> sub_462AA0: an unknown sprite is fatal.
                 if let [handle, _] = args.as_slice()
-                    && !self.graph90_object_matches(
-                        *handle,
-                        GRAPH90_SPRITE_TAG,
-                        512,
-                        GRAPH90_CLASS_SPRITE,
-                    )
+                    && !self.graph90_object_matches(*handle, GRAPH90_SPRITE_TAG, 512, GRAPH90_CLASS_SPRITE)
                 {
                     return Some(Err(ethornell_vm::VmError::Runtime(
                         "無効なスプライトハンドルが指定されました".into(),
@@ -3244,15 +3345,9 @@ impl RuntimeTraceApi {
                 // 8-bit nor ARGB (2) are script errors; -1 clears the aux
                 // bitmap. Setting one drops an aux-object relation.
                 if let [handle, bitmap] = args.as_slice() {
-                    if !self.graph90_object_matches(
-                        *handle,
-                        GRAPH90_SPRITE_TAG,
-                        512,
-                        GRAPH90_CLASS_SPRITE,
-                    ) {
-                        return Some(Err(ethornell_vm::VmError::Runtime(
-                            "無効なスプライトハンドルが指定されました".to_string(),
-                        )));
+                    if !self.graph90_object_matches(*handle, GRAPH90_SPRITE_TAG, 512, GRAPH90_CLASS_SPRITE)
+                    {
+                        return Some(Err(ethornell_vm::VmError::Runtime("無効なスプライトハンドルが指定されました".to_string())));
                     }
                     if *bitmap != -1 {
                         match self.query_bitmap_info(*bitmap) {
@@ -3326,9 +3421,7 @@ impl RuntimeTraceApi {
                     512,
                     GRAPH90_CLASS_SPRITE,
                 ) {
-                    return Some(Err(ethornell_vm::VmError::Runtime(
-                        "無効なスプライトハンドルが指定されました".to_string(),
-                    )));
+                    return Some(Err(ethornell_vm::VmError::Runtime("無効なスプライトハンドルが指定されました".to_string())));
                 }
                 if self.resource_image_region(args[3]).is_none() {
                     return Some(Err(ethornell_vm::VmError::Runtime(format!(
@@ -3426,89 +3519,79 @@ impl RuntimeTraceApi {
                         ))));
                     }
                     if !sprite_valid {
-                        return Some(Err(ethornell_vm::VmError::Runtime(
-                            "無効なスプライトハンドルが指定されました".to_string(),
-                        )));
+                        return Some(Err(ethornell_vm::VmError::Runtime("無効なスプライトハンドルが指定されました".to_string())));
                     }
                     if matches!(mode, 0 | 2 | 5 | 6) && !bitmap_valid {
                         return Some(Err(ethornell_vm::VmError::Runtime(format!(
                             "指定されたビットマップ [ {primary_bitmap} ] は無効です"
                         ))));
                     }
-                    let replaced = self
-                        .graph90_replace_sprite_primary(*object, *primary_bitmap)
-                        .map_err(|_| {
-                            ethornell_vm::VmError::Runtime(format!(
-                                "指定されたビットマップ [ {primary_bitmap} ] は無効です"
-                            ))
-                        });
+                    let replaced = self.graph90_replace_sprite_primary(*object, *primary_bitmap)
+                        .map_err(|_| ethornell_vm::VmError::Runtime(format!(
+                            "指定されたビットマップ [ {primary_bitmap} ] は無効です"
+                        )));
                     let replaced = match replaced {
                         Ok(replaced) => replaced,
                         Err(error) => return Some(Err(error)),
                     };
-                    let layer_state = self.graph_layers.get(object).map(|layer| {
-                        (
-                            layer.x,
-                            layer.y,
-                            layer.width,
-                            layer.height,
-                            layer.opacity,
-                            layer.z,
-                            layer.enabled,
-                        )
-                    });
-                    let chain_drawable = self.display_tree.chain_drawable(*object);
-                    let draw_eligible = self
-                        .graph_layers
-                        .get(object)
-                        .is_some_and(|layer| self.should_draw_graph_layer(*object, layer));
-                    let bitmap_format = self.bitmap_formats.get(primary_bitmap).copied();
-                    let bitmap_alpha = self.graph_bitmap_image(*primary_bitmap).map(|image| {
-                        let nonzero = image
-                            .rgba
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .filter(|pixel| pixel[3] != 0)
-                            .count();
-                        let max = image
-                            .rgba
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|pixel| pixel[3])
-                            .max()
-                            .unwrap_or_default();
-                        (nonzero, max)
-                    });
-                    let effective_opacity = self
-                        .graph_object_properties
-                        .get(object)
-                        .map(RuntimeGraphObjectProperties::opacity);
-                    let ignore_source_alpha = self
-                        .graph_layers
-                        .get(object)
-                        .is_some_and(|layer| self.graph_layer_ignores_source_alpha(*object, layer));
-                    tracing::info!(
-                        object = *object,
-                        mode,
-                        old_primary,
-                        primary_bitmap = *primary_bitmap,
-                        sprite_valid,
-                        bitmap_valid,
-                        replaced,
-                        ?layer_state,
-                        native_position = ?self.graph_native_base_position(*object),
-                        owner = ?self.graph_native_owners.get(object),
-                        parent = ?self.display_tree.parent(*object),
-                        chain_drawable,
-                        draw_eligible,
-                        ?bitmap_format,
-                        ?bitmap_alpha,
-                        ?effective_opacity,
-                        ignore_source_alpha,
-                        "GraphReplaceSpritePrimaryBitmap"
-                    );
+                    if tracing::enabled!(tracing::Level::INFO) {
+                        let layer_state = self.graph_layers.get(object).map(|layer| {
+                            (
+                                layer.x,
+                                layer.y,
+                                layer.width,
+                                layer.height,
+                                layer.opacity,
+                                layer.z,
+                                layer.enabled,
+                            )
+                        });
+                        let chain_drawable = self.display_tree.chain_drawable(*object);
+                        let draw_eligible = self
+                            .graph_layers
+                            .get(object)
+                            .is_some_and(|layer| self.should_draw_graph_layer(*object, layer));
+                        let bitmap_format = self.bitmap_formats.get(primary_bitmap).copied();
+                        let bitmap_alpha = self.graph_bitmap_pixels(*primary_bitmap).map(|image| {
+                            let mut nonzero = 0usize;
+                            let mut max = 0u8;
+                            for pixel in image.rgba.as_chunks::<4>().0 {
+                                if pixel[3] != 0 {
+                                    nonzero += 1;
+                                }
+                                max = max.max(pixel[3]);
+                            }
+                            (nonzero, max)
+                        });
+                        let effective_opacity = self
+                            .graph_object_properties
+                            .get(object)
+                            .map(RuntimeGraphObjectProperties::opacity);
+                        let ignore_source_alpha = self
+                            .graph_layers
+                            .get(object)
+                            .is_some_and(|layer| self.graph_layer_ignores_source_alpha(*object, layer));
+                        tracing::info!(
+                            object = *object,
+                            mode,
+                            old_primary,
+                            primary_bitmap = *primary_bitmap,
+                            sprite_valid,
+                            bitmap_valid,
+                            replaced,
+                            ?layer_state,
+                            native_position = ?self.graph_native_base_position(*object),
+                            owner = ?self.graph_native_owners.get(object),
+                            parent = ?self.display_tree.parent(*object),
+                            chain_drawable,
+                            draw_eligible,
+                            ?bitmap_format,
+                            ?bitmap_alpha,
+                            ?effective_opacity,
+                            ignore_source_alpha,
+                            "GraphReplaceSpritePrimaryBitmap"
+                        );
+                    }
                     if replaced {
                         self.graph_redraw_requested = Some(false);
                     }
@@ -3538,17 +3621,12 @@ impl RuntimeTraceApi {
                 {
                     return Some(Err(error));
                 }
-                if !self.graph90_object_matches(
-                    args[0],
-                    GRAPH90_SPRITE_TAG,
-                    512,
-                    GRAPH90_CLASS_SPRITE,
-                ) {
+                if !self.graph90_object_matches(args[0], GRAPH90_SPRITE_TAG, 512, GRAPH90_CLASS_SPRITE)
+                {
                     return fail("無効なスプライトハンドルが指定されました".into());
                 }
                 let sizes = [args[3], args[4]].map(|bitmap| {
-                    self.query_bitmap_info(bitmap)
-                        .map(|info| (info.width, info.height))
+                    self.query_bitmap_info(bitmap).map(|info| (info.width, info.height))
                 });
                 if sizes.iter().any(Option::is_none) {
                     return fail(format!(
@@ -3629,21 +3707,12 @@ impl RuntimeTraceApi {
                 // sub_43EBB0: unknown sprite (255), bitmap (1), a scaled
                 // extent below two pixels (8).
                 if args.len() == 13 {
-                    if let Err(error) = Self::graph90_validate_sprite_arguments(
-                        id,
-                        args[12],
-                        args[11],
-                        args[10],
-                        &[],
-                    ) {
+                    if let Err(error) =
+                        Self::graph90_validate_sprite_arguments(id, args[12], args[11], args[10], &[])
+                    {
                         return Some(Err(error));
                     }
-                    if !self.graph90_object_matches(
-                        args[0],
-                        GRAPH90_SPRITE_TAG,
-                        512,
-                        GRAPH90_CLASS_SPRITE,
-                    ) {
+                    if !self.graph90_object_matches(args[0], GRAPH90_SPRITE_TAG, 512, GRAPH90_CLASS_SPRITE) {
                         return Some(Err(ethornell_vm::VmError::Runtime(
                             "無効なスプライトハンドルが指定されました".into(),
                         )));
@@ -3742,12 +3811,7 @@ impl RuntimeTraceApi {
                     {
                         return Some(Err(error));
                     }
-                    if !self.graph90_object_matches(
-                        args[0],
-                        GRAPH90_SPRITE_TAG,
-                        512,
-                        GRAPH90_CLASS_SPRITE,
-                    ) {
+                    if !self.graph90_object_matches(args[0], GRAPH90_SPRITE_TAG, 512, GRAPH90_CLASS_SPRITE) {
                         return Some(Err(ethornell_vm::VmError::Runtime(
                             "無効なスプライトハンドルが指定されました".into(),
                         )));
@@ -3782,9 +3846,7 @@ impl RuntimeTraceApi {
                         .named_properties
                         .insert("mode3-fixed-parameter".to_string(), args[6]);
                     self.graph90_sync_mode3_primary_layer(&args);
-                    if let Err(error) = self.configure_sprite_mask(&args) {
-                        return Some(Err(error));
-                    }
+                    if let Err(error)=self.configure_sprite_mask(&args) {return Some(Err(error));}
                     self.graph90_record_call(args[0], id, &args);
                 }
                 ethornell_vm::Value::None
@@ -3801,12 +3863,7 @@ impl RuntimeTraceApi {
                     {
                         return Some(Err(error));
                     }
-                    if !self.graph90_object_matches(
-                        args[0],
-                        GRAPH90_SPRITE_TAG,
-                        512,
-                        GRAPH90_CLASS_SPRITE,
-                    ) {
+                    if !self.graph90_object_matches(args[0], GRAPH90_SPRITE_TAG, 512, GRAPH90_CLASS_SPRITE) {
                         return Some(Err(ethornell_vm::VmError::Runtime(
                             "無効なスプライトハンドルが指定されました".into(),
                         )));
@@ -3847,7 +3904,7 @@ impl RuntimeTraceApi {
                         .named_properties
                         .insert("mode4-record-pointer".to_string(), args[6]);
                     self.graph90_sync_mode4_primary_layer(&args);
-                    self.graph90_bind_vm_effect(args[0], args[3], args[4]);
+                    self.graph90_bind_vm_effect(args[0],args[3],args[4]);
                     if let Err(reason) = self.graph90_refresh_vm_effect(args[0]) {
                         let message = if reason.contains("primary") {
                             format!("無効なビットマップ [ {} ] が指定されました", args[3])
@@ -3898,9 +3955,7 @@ impl RuntimeTraceApi {
                     512,
                     GRAPH90_CLASS_SPRITE,
                 ) {
-                    return Some(Err(ethornell_vm::VmError::Runtime(
-                        "無効なスプライトハンドルが指定されました".to_string(),
-                    )));
+                    return Some(Err(ethornell_vm::VmError::Runtime("無効なスプライトハンドルが指定されました".to_string())));
                 }
                 let primary = self.query_bitmap_info(args[4]);
                 let secondary = (args[5] != -1).then(|| self.query_bitmap_info(args[5]));
@@ -4092,11 +4147,7 @@ impl RuntimeTraceApi {
             }
             (0x90, 0x5D) => {
                 let args = Self::graph90_source_args(stack, 20);
-                if args.len() != 20 {
-                    return Some(Err(ethornell_vm::VmError::Runtime(
-                        "90:5D expected twenty arguments".into(),
-                    )));
-                }
+                if args.len()!=20 {return Some(Err(ethornell_vm::VmError::Runtime("90:5D expected twenty arguments".into())));}
                 // sub_47DA60: bitmap, mixing ratio, blend mode, transparency,
                 // priority; sub_462A10: unknown sprite (255), bitmaps (1),
                 // projection scale (8).
@@ -4108,12 +4159,7 @@ impl RuntimeTraceApi {
                 {
                     return Some(Err(error));
                 }
-                if !self.graph90_object_matches(
-                    args[0],
-                    GRAPH90_SPRITE_TAG,
-                    512,
-                    GRAPH90_CLASS_SPRITE,
-                ) {
+                if !self.graph90_object_matches(args[0], GRAPH90_SPRITE_TAG, 512, GRAPH90_CLASS_SPRITE) {
                     return Some(Err(ethornell_vm::VmError::Runtime(
                         "無効なスプライトハンドルが指定されました".into(),
                     )));
@@ -4135,25 +4181,11 @@ impl RuntimeTraceApi {
                         Some(args[18]),
                         Some(args[19]),
                     );
-                    let primary_info = self.query_bitmap_info(args[4]);
-                    let secondary_info = if args[5] == -1 {
-                        None
-                    } else {
-                        self.query_bitmap_info(args[5])
-                    };
-                    if primary_info.is_none() || args[5] != -1 && secondary_info.is_none() {
-                        return Some(Err(ethornell_vm::VmError::Runtime(format!(
-                            "指定されたビットマップ [ {} , {} ] のいずれかが無効です",
-                            args[4], args[5]
-                        ))));
-                    }
-                    if let (Some(primary), Some(secondary)) = (primary_info, secondary_info) {
-                        if primary.width != secondary.width
-                            || primary.height != secondary.height
-                            || primary.format != secondary.format
-                        {
-                            return Some(Ok(ethornell_vm::Value::None));
-                        }
+                    let primary_info=self.query_bitmap_info(args[4]);
+                    let secondary_info=if args[5]==-1 {None}else{self.query_bitmap_info(args[5])};
+                    if primary_info.is_none() || args[5]!=-1 && secondary_info.is_none() {return Some(Err(ethornell_vm::VmError::Runtime(format!("指定されたビットマップ [ {} , {} ] のいずれかが無効です", args[4], args[5]))));}
+                    if let (Some(primary),Some(secondary))=(primary_info,secondary_info) {
+                        if primary.width!=secondary.width || primary.height!=secondary.height || primary.format!=secondary.format {return Some(Ok(ethornell_vm::Value::None));}
                     }
                     self.graph90_begin_sprite_configuration(args[0], 6);
                     let properties = self.graph_object_properties.entry(args[0]).or_default();
@@ -4241,11 +4273,7 @@ impl RuntimeTraceApi {
                         ))));
                     }
                     self.graph90_record_call(args[0], id, &args);
-                } else {
-                    return Some(Err(ethornell_vm::VmError::Runtime(
-                        "90:5D invalid sprite object".into(),
-                    )));
-                }
+                } else {return Some(Err(ethornell_vm::VmError::Runtime("90:5D invalid sprite object".into())));}
                 ethornell_vm::Value::None
             }
             (0x90, 0x60) => {
@@ -4285,12 +4313,7 @@ impl RuntimeTraceApi {
             (0x90, 0x64) => {
                 let args = Self::graph90_source_args(stack, 2);
                 if let [handle, _] = args.as_slice()
-                    && !self.graph90_object_matches(
-                        *handle,
-                        GRAPH90_FILTER_TAG,
-                        8,
-                        GRAPH90_CLASS_FILTER,
-                    )
+                    && !self.graph90_object_matches(*handle, GRAPH90_FILTER_TAG, 8, GRAPH90_CLASS_FILTER)
                 {
                     return Some(Err(ethornell_vm::VmError::Runtime(
                         "無効なフィルターハンドルが指定されました".into(),
@@ -4310,11 +4333,9 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::None
             }
             (0x90, 0x65 | 0x66) => {
-                let args = Self::graph90_source_args(stack, if id == 0x65 { 4 } else { 7 });
-                if let Err(error) = self.configure_native_filter(id, &args) {
-                    return Some(Err(error));
-                }
-                self.graph90_record_call(args[0], id, &args);
+                let args=Self::graph90_source_args(stack,if id==0x65{4}else{7});
+                if let Err(error)=self.configure_native_filter(id,&args){return Some(Err(error));}
+                self.graph90_record_call(args[0],id,&args);
                 ethornell_vm::Value::None
             }
             (0x90, 0x70) => {
@@ -4361,17 +4382,10 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::None
             }
             (0x90, 0x75 | 0x76 | 0x79 | 0x7A) => {
-                let count = match id {
-                    0x75 => 7,
-                    0x76 => 5,
-                    0x79 => 6,
-                    _ => 2,
-                };
-                let args = Self::graph90_source_args(stack, count);
-                if let Err(error) = self.configure_native_map(id, &args) {
-                    return Some(Err(error));
-                }
-                self.graph90_record_call(args[0], id, &args);
+                let count=match id{0x75=>7,0x76=>5,0x79=>6,_=>2};
+                let args=Self::graph90_source_args(stack,count);
+                if let Err(error)=self.configure_native_map(id,&args){return Some(Err(error));}
+                self.graph90_record_call(args[0],id,&args);
                 ethornell_vm::Value::None
             }
             (0x90, 0x78) => unreachable!("90:78 uses the VM u16 tile-table bridge"),
@@ -4400,24 +4414,19 @@ impl RuntimeTraceApi {
                 // (2), width not divisible (3) are fatal; 0 clears.
                 let fail = |message: String| Some(Err(ethornell_vm::VmError::Runtime(message)));
                 if character_count as u32 > 0xFF {
-                    return fail(format!(
-                        "無効な文字数 [ {character_count} ] が指定されました"
-                    ));
+                    return fail(format!("無効な文字数 [ {character_count} ] が指定されました"));
                 }
                 if character_count == 0 {
                     self.fullwidth_glyph_bitmap = None;
                     self.fullwidth_glyph_count = 0;
                     self.fullwidth_glyph_cell_width = 0;
                 } else {
-                    let Some((width, _height)) = self.bitmap_dimensions.get(&bitmap).copied()
-                    else {
+                    let Some((width, _height)) = self.bitmap_dimensions.get(&bitmap).copied() else {
                         return fail(format!("無効なビットマップ [ {bitmap} ] が指定されました"));
                     };
                     let count = character_count as u32;
                     if width % count != 0 {
-                        return fail(format!(
-                            "指定されたビットマップ [ {bitmap} ] は適合しません"
-                        ));
+                        return fail(format!("指定されたビットマップ [ {bitmap} ] は適合しません"));
                     }
                     self.fullwidth_glyph_bitmap = Some(bitmap);
                     self.fullwidth_glyph_count = character_count;
@@ -4503,7 +4512,7 @@ impl RuntimeTraceApi {
                     ))));
                 };
                 let is_bg = self.manager.read_by_entry_raw(&entry).is_ok_and(|bytes| {
-                    bytes.starts_with(b"CompressedBG___") || bytes.starts_with(b"BM")
+                    ethornell_image::is_cbg_header(&bytes) || bytes.starts_with(b"BM")
                 });
                 if !is_bg || !self.load_graph_image_resource(target, &archive, &file) {
                     return Some(Err(ethornell_vm::VmError::Runtime(format!(
@@ -4512,19 +4521,11 @@ impl RuntimeTraceApi {
                 }
                 if let Some(&(width, height)) = self.bitmap_dimensions.get(&target) {
                     let format = self.bitmap_formats.get(&target).copied().unwrap_or(2);
-                    let pixel = if format == 2 {
-                        [0, 0, 0, 0]
-                    } else {
-                        [0, 0, 0, 255]
-                    };
+                    let pixel = if format == 2 { [0, 0, 0, 0] } else { [0, 0, 0, 255] };
                     let key = format!("runtime:bitmap:{target}");
                     self.store_graph_image(
                         key.clone(),
-                        DecodedImage {
-                            width,
-                            height,
-                            rgba: pixel.repeat(width as usize * height as usize),
-                        },
+                        DecodedImage { width, height, rgba: pixel.repeat(width as usize * height as usize) },
                     );
                     if let Some(resource) = self.graph_resources.get_mut(&target) {
                         resource.key = key;
@@ -4544,12 +4545,8 @@ impl RuntimeTraceApi {
                 }
                 if let Err(code) = self.flip_graph_bitmap(destination, source, direction) {
                     return Some(Err(ethornell_vm::VmError::Runtime(match code {
-                        0x8000_0009 => {
-                            format!("出力先に指定されたビットマップ [ {destination} ] は無効です")
-                        }
-                        0x8000_000A => {
-                            format!("参照元に指定されたビットマップ [ {source} ] は無効です")
-                        }
+                        0x8000_0009 => format!("出力先に指定されたビットマップ [ {destination} ] は無効です"),
+                        0x8000_000A => format!("参照元に指定されたビットマップ [ {source} ] は無効です"),
                         _ => format!("無効な方向 [ {direction} ] が指定されました"),
                     })));
                 }
@@ -4566,27 +4563,23 @@ impl RuntimeTraceApi {
                 }
                 if let Err(code) = self.downsample_graph_bitmap_half(destination, source) {
                     return Some(Err(ethornell_vm::VmError::Runtime(match code {
-                        0x8000_0006 => {
-                            format!("参照元に指定されたビットマップ [ {source} ] は小さすぎます")
-                        }
+                        0x8000_0006 => format!("参照元に指定されたビットマップ [ {source} ] は小さすぎます"),
                         _ => format!("参照元に指定されたビットマップ [ {source} ] は無効です"),
                     })));
                 }
                 ethornell_vm::Value::None
             }
             (0x90, 0xC4) => {
-                if file_policy::restricted() {
-                    return Some(Err(ethornell_vm::VmError::Runtime(
-                        "unsupported external bitmap descriptor import".into(),
-                    )));
-                }
+                if file_policy::restricted() {return Some(Err(ethornell_vm::VmError::Runtime("unsupported external bitmap descriptor import".into())));}
                 let pixel_mode = pop_int_value(stack).unwrap_or_default();
                 let file = pop_string_value(stack).unwrap_or_default();
                 let destination = pop_int_value(stack).unwrap_or_default();
                 let status = if !matches!(pixel_mode, -1 | 1 | 2 | 3) {
                     -1
                 } else if let Some(bytes) = read_runtime_bytes(&self.manager, "", &file) {
-                    match Some(bytes).and_then(|bytes| decode_image(&bytes).ok()) {
+                    match Some(bytes)
+                        .and_then(|bytes| decode_image(&bytes).ok())
+                    {
                         Some(image) => {
                             // The target writes a GDI+ bitmap descriptor through
                             // the BP destination. VM-owned pointer emission is
@@ -4614,11 +4607,7 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::Int(status)
             }
             (0x90, 0xC5) => {
-                if file_policy::restricted() {
-                    return Some(Err(ethornell_vm::VmError::Runtime(
-                        "unsupported external bitmap export; atomic user-save API required".into(),
-                    )));
-                }
+                if file_policy::restricted() {return Some(Err(ethornell_vm::VmError::Runtime("unsupported external bitmap export; atomic user-save API required".into())));}
                 let bitmap = pop_int_value(stack).unwrap_or_default();
                 let quality = pop_int_value(stack).unwrap_or_default();
                 let format = pop_int_value(stack).unwrap_or_default();
@@ -4679,10 +4668,7 @@ impl RuntimeTraceApi {
                 if let Err(error) = target_checks::bitmap(bitmap) {
                     return Some(Err(error));
                 }
-                let key = (
-                    Some(namespace.to_ascii_lowercase()),
-                    name.to_ascii_lowercase(),
-                );
+                let key = (Some(namespace.to_ascii_lowercase()), name.to_ascii_lowercase());
                 // sub_401CE0: the BG registry first, then the DCCache.
                 let bytes = if consume {
                     self.graph_blob_cache.remove(&key)
@@ -4721,10 +4707,7 @@ impl RuntimeTraceApi {
                 // pushed operand: destination, x, y, source, anchor x/y,
                 // scale x/y, translation x/y/z, pitch, heading, bank, axis
                 // order, perspective distance, blend mode, blend parameter.
-                let args = pop_args(stack, 18)
-                    .iter()
-                    .map(value_to_i32)
-                    .collect::<Vec<_>>();
+                let args = pop_args(stack, 18).iter().map(value_to_i32).collect::<Vec<_>>();
                 let arg = |pushed: usize| args.get(17 - pushed).copied().unwrap_or_default();
                 let (destination, source) = (arg(0), arg(3));
                 let blit = crate::perspective_blit::PerspectiveBlit {
@@ -4776,13 +4759,7 @@ impl RuntimeTraceApi {
                     spans.as_ref(),
                     &blit,
                 );
-                tracing::debug!(
-                    destination,
-                    source,
-                    ?blit,
-                    changed,
-                    "GraphTransformBitmapGeneral"
-                );
+                tracing::debug!(destination, source, ?blit, changed, "GraphTransformBitmapGeneral");
                 if changed {
                     self.store_runtime_bitmap(destination, target, target_format);
                 }
@@ -4793,12 +4770,12 @@ impl RuntimeTraceApi {
                 let destination = pop_int_value(stack).unwrap_or_default();
                 // sub_4801C0 -> sub_405120: destination (9) then source (10)
                 // must exist.
-                if self.graph_bitmap_image(destination).is_none() {
+                if self.resource_image_region(destination).is_none() {
                     return Some(Err(ethornell_vm::VmError::Runtime(format!(
                         "出力先に指定されたビットマップ [ {destination} ] は無効です"
                     ))));
                 }
-                if self.graph_bitmap_image(source).is_none() {
+                if self.resource_image_region(source).is_none() {
                     return Some(Err(ethornell_vm::VmError::Runtime(format!(
                         "参照元に指定されたビットマップ [ {source} ] は無効です"
                     ))));
@@ -4934,4 +4911,5 @@ impl RuntimeTraceApi {
             }
         }
     }
+
 }

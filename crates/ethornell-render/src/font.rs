@@ -70,28 +70,6 @@ impl FontProvider {
             .collect()
     }
 
-    /// Logs characters of `text` the font lacks, each once per process,
-    /// and lets the caller draw them blank. Games on Windows reach such
-    /// characters through GDI font linking; ending the session over one
-    /// symbol (a patch font without U+2015) is worse than a blank cell.
-    pub fn warn_missing_coverage(font: &FontArc, text: &str) {
-        static LOGGED: std::sync::Mutex<std::collections::BTreeSet<char>> =
-            std::sync::Mutex::new(std::collections::BTreeSet::new());
-        let missing = Self::missing_glyphs(font, text);
-        if missing.is_empty() {
-            return;
-        }
-        let Ok(mut logged) = LOGGED.lock() else { return };
-        let new: Vec<String> = missing
-            .into_iter()
-            .filter(|ch| logged.len() < 256 && logged.insert(*ch))
-            .map(|ch| format!("U+{:04X}", u32::from(ch)))
-            .collect();
-        if !new.is_empty() {
-            tracing::warn!(chars = %new.join(" "), "GPU text font lacks glyphs; drawing them blank");
-        }
-    }
-
     pub fn require_coverage(font: &FontArc, text: &str) -> Result<()> {
         let missing = Self::missing_glyphs(font, text);
         if missing.is_empty() {

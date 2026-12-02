@@ -1,4 +1,6 @@
-use byteorder::{LittleEndian, ReadBytesExt};
+#![cfg_attr(target_os = "vita", feature(stdarch_arm_neon_intrinsics))]
+
+use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use ethornell_core::{EthornellError, Result};
 use serde::Serialize;
 use std::io::Cursor;
@@ -14,11 +16,16 @@ pub use cbg::decode_native_buffer as decode_cbg_native_buffer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ImageFormat {
     CompressedBg,
+    CompressedBgMt,
     RawBgiImage,
     Png,
     Jpeg,
     Bmp,
     Unknown,
+}
+
+pub fn is_cbg_header(buf: &[u8]) -> bool {
+    buf.starts_with(b"CompressedBG___") || buf.starts_with(b"CompressedBG_MT\0")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -94,6 +101,8 @@ pub struct DecodedImage {
 pub fn detect_image_format(buf: &[u8]) -> ImageFormat {
     if buf.starts_with(b"CompressedBG___") {
         ImageFormat::CompressedBg
+    } else if buf.starts_with(b"CompressedBG_MT\0") {
+        ImageFormat::CompressedBgMt
     } else if buf.starts_with(b"\x89PNG\r\n\x1a\n") {
         ImageFormat::Png
     } else if buf.starts_with(b"\xff\xd8\xff") {
@@ -125,6 +134,68 @@ pub fn raw_bgi_native_bitmap_format(buf: &[u8]) -> Option<i32> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastRawBgiHeader {
+    pub width: u32,
+    pub height: u32,
+    pub native_bitmap_format: i32,
+    pub embedded_point: Option<[i32; 2]>,
+}
+
+/// Validate and extract the 16-byte Raw BGI header from a decoded prefix + known
+/// total uncompressed byte length without decompressing the pixel payload.
+pub fn probe_raw_bgi_header(prefix: &[u8], total_len: usize) -> Option<FastRawBgiHeader> {
+    if prefix.len() < 16
+        || prefix.starts_with(b"CompressedBG___")
+        || prefix.starts_with(b"\x89PNG\r\n\x1a\n")
+        || prefix.starts_with(b"\xff\xd8\xff")
+        || prefix.starts_with(b"BM")
+    {
+        return None;
+    }
+    let width = u16::from_le_bytes([prefix[0], prefix[1]]) as u32;
+    let height = u16::from_le_bytes([prefix[2], prefix[3]]) as u32;
+    let bpp = u16::from_le_bytes([prefix[4], prefix[5]]);
+    let flags = u16::from_le_bytes([prefix[6], prefix[7]]);
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || flags > 1 {
+        return None;
+    }
+    let (pixel_bytes, native_bitmap_format) = match bpp {
+        8 => (1usize, 3),
+        24 => (3, 1),
+        32 => {
+            let subtype = u16::from_le_bytes([prefix[8], prefix[9]]);
+            let fmt = match subtype {
+                4 => 4,
+                5 => 5,
+                7 => 1,
+                _ => 2,
+            };
+            (4, fmt)
+        }
+        _ => return None,
+    };
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(pixel_bytes))
+        .and_then(|bytes| bytes.checked_add(16))?;
+    if expected != total_len {
+        return None;
+    }
+    let embedded_point = (u16::from_le_bytes([prefix[10], prefix[11]]) == 1).then(|| {
+        [
+            i32::from(u16::from_le_bytes([prefix[12], prefix[13]])),
+            i32::from(u16::from_le_bytes([prefix[14], prefix[15]])),
+        ]
+    });
+    Some(FastRawBgiHeader {
+        width,
+        height,
+        native_bitmap_format,
+        embedded_point,
+    })
+}
+
 /// sub_402730 passes these unsigned WORDs to the bitmap registry when
 /// header word +0x0a is 1. They are metadata, not mandatory zero padding.
 pub fn raw_bgi_embedded_point(buf: &[u8]) -> Option<[i32; 2]> {
@@ -141,7 +212,7 @@ pub fn raw_bgi_embedded_point(buf: &[u8]) -> Option<[i32; 2]> {
 
 pub fn decode_image(data: &[u8]) -> Result<DecodedImage> {
     match detect_image_format(data) {
-        ImageFormat::CompressedBg => decode_cbg(data),
+        ImageFormat::CompressedBg | ImageFormat::CompressedBgMt => decode_cbg(data),
         ImageFormat::RawBgiImage => decode_raw_bgi_image(data),
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Bmp => decode_standard_image(data),
         format => Err(EthornellError::UnsupportedFormat(format!(
@@ -190,6 +261,9 @@ pub fn write_rgba_png(image: &DecodedImage, output: &Path) -> Result<()> {
 }
 
 fn decode_standard_image(data: &[u8]) -> Result<DecodedImage> {
+    if let Some(mask) = BmpMask::parse(data)? {
+        return mask.decode();
+    }
     if let Some(image) = decode_bmp_32bpp_rgb_with_alpha(data) {
         return Ok(image);
     }
@@ -204,13 +278,16 @@ fn decode_standard_image(data: &[u8]) -> Result<DecodedImage> {
     })
 }
 
-/// Map standard BMP storage to the runtime's opaque RGB / alpha RGBA formats.
+/// Returns the native bitmap format (1 for RGB, 2 for RGBA, 3 for grayscale)
 pub fn bmp_native_bitmap_format(data: &[u8]) -> Result<i32> {
     use image::ImageDecoder;
+    if BmpMask::parse(data)?.is_some() {
+        return Ok(3);
+    }
     let decoder = image::codecs::bmp::BmpDecoder::new(Cursor::new(data))
         .map_err(|err| EthornellError::UnsupportedFormat(format!("BMP header: {err}")))?;
     Ok(
-        if decoder.color_type().has_alpha() || decode_bmp_32bpp_rgb_with_alpha(data).is_some() {
+        if decoder.color_type().has_alpha() || bmp_32bpp_rgb_has_alpha(data) {
             2
         } else {
             1
@@ -218,11 +295,81 @@ pub fn bmp_native_bitmap_format(data: &[u8]) -> Result<i32> {
     )
 }
 
-/// BGI system graphics are 32-bpp `BI_RGB` BMPs whose fourth byte is a real
-/// alpha mask. Generic decoders treat that byte as padding, so read it here.
-/// A bitmap whose fourth byte is zero everywhere was written by a tool that
-/// leaves the byte unused, and stays opaque (`None`).
-fn decode_bmp_32bpp_rgb_with_alpha(data: &[u8]) -> Option<DecodedImage> {
+struct BmpMask<'a> {
+    pixels: &'a [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    bottom_up: bool,
+}
+
+impl<'a> BmpMask<'a> {
+    // BGI 1.520 reads each palette index as a gray level (sub_4019A0)
+    fn parse(data: &'a [u8]) -> Result<Option<Self>> {
+        let Some(header) = data.get(..54) else {
+            return Ok(None);
+        };
+        if !header.starts_with(b"BM")
+            || LittleEndian::read_u32(&header[14..]) != 40
+            || LittleEndian::read_u16(&header[26..]) != 1
+            || LittleEndian::read_u16(&header[28..]) != 8
+            || LittleEndian::read_u32(&header[30..]) != 0
+        {
+            return Ok(None);
+        }
+        let offset = LittleEndian::read_u32(&header[10..]) as usize;
+        let width = LittleEndian::read_i32(&header[18..]);
+        let height = LittleEndian::read_i32(&header[22..]);
+        if offset < header.len() || width <= 0 || height == 0 {
+            return Err(EthornellError::Parse("invalid BMP mask header".into()));
+        }
+        let bottom_up = height > 0;
+        let width = width as usize;
+        let height = height.unsigned_abs() as usize;
+        let stride = width.next_multiple_of(4);
+        // BGI accepts files that omit padding after the last row
+        let size = (height - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(width));
+        let pixels = size
+            .and_then(|n| data.get(offset..)?.get(..n))
+            .ok_or_else(|| EthornellError::Parse("truncated BMP mask".into()))?;
+        Ok(Some(Self {
+            pixels,
+            width,
+            height,
+            stride,
+            bottom_up,
+        }))
+    }
+
+    fn decode(&self) -> Result<DecodedImage> {
+        let (width, height) = (self.width as u32, self.height as u32);
+        image::Limits::default()
+            .reserve_buffer(width, height, image::ColorType::Rgba8)
+            .map_err(|err| EthornellError::Parse(format!("BMP mask dimensions: {err}")))?;
+        let mut rgba = vec![0; self.width * self.height * 4];
+        for (row, source) in self.pixels.chunks(self.stride).enumerate() {
+            let y = if self.bottom_up {
+                self.height - 1 - row
+            } else {
+                row
+            };
+            let start = y * self.width * 4;
+            let output = &mut rgba[start..start + self.width * 4];
+            for (pixel, &level) in output.chunks_exact_mut(4).zip(source) {
+                pixel.copy_from_slice(&[level, level, level, 255]);
+            }
+        }
+        Ok(DecodedImage {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+fn parse_bmp_32bpp_rgb_pixels(data: &[u8]) -> Option<(usize, usize, bool, &[u8])> {
     const BI_RGB: u32 = 0;
     let u16_at = |offset: usize| {
         Some(u16::from_le_bytes(
@@ -249,16 +396,40 @@ fn decode_bmp_32bpp_rgb_with_alpha(data: &[u8]) -> Option<DecodedImage> {
     let (width, rows) = (width as usize, height.unsigned_abs() as usize);
     let stride = width.checked_mul(4)?;
     let pixels = data.get(pixel_offset..pixel_offset.checked_add(stride.checked_mul(rows)?)?)?;
-    if pixels.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+    Some((width, rows, height > 0, pixels))
+}
+
+fn bmp_32bpp_rgb_has_alpha(data: &[u8]) -> bool {
+    let Some((_, _, _, pixels)) = parse_bmp_32bpp_rgb_pixels(data) else {
+        return false;
+    };
+    pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0)
+}
+
+/// BGI system graphics are 32-bpp `BI_RGB` BMPs whose fourth byte is a real
+/// alpha mask. Generic decoders treat that byte as padding, so read it here.
+/// A bitmap whose fourth byte is zero everywhere was written by a tool that
+/// leaves the byte unused, and stays opaque (`None`).
+fn decode_bmp_32bpp_rgb_with_alpha(data: &[u8]) -> Option<DecodedImage> {
+    let (width, rows, bottom_up, pixels) = parse_bmp_32bpp_rgb_pixels(data)?;
+    if !pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0) {
         return None;
     }
+    let stride = width * 4;
     let mut rgba = vec![0u8; stride * rows];
-    for (row, source) in pixels.chunks_exact(stride).enumerate() {
-        // Positive heights store the bottom row first.
-        let target_row = if height > 0 { rows - 1 - row } else { row };
-        let target = &mut rgba[target_row * stride..(target_row + 1) * stride];
-        for (out, bgra) in target.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
-            out.copy_from_slice(&[bgra[2], bgra[1], bgra[0], bgra[3]]);
+    let dst_rows = rgba.as_chunks_mut::<4>().0.chunks_exact_mut(width);
+    let src_rows = pixels.as_chunks::<4>().0.chunks_exact(width);
+    if bottom_up {
+        for (dst_row, src_row) in dst_rows.rev().zip(src_rows) {
+            for (out, bgra) in dst_row.iter_mut().zip(src_row.iter()) {
+                *out = [bgra[2], bgra[1], bgra[0], bgra[3]];
+            }
+        }
+    } else {
+        for (dst_row, src_row) in dst_rows.zip(src_rows) {
+            for (out, bgra) in dst_row.iter_mut().zip(src_row.iter()) {
+                *out = [bgra[2], bgra[1], bgra[0], bgra[3]];
+            }
         }
     }
     Some(DecodedImage {
@@ -346,14 +517,33 @@ fn decode_raw_bgi_image(data: &[u8]) -> Result<DecodedImage> {
         encoded
     };
 
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    for pixel in pixels.chunks_exact(pixel_bytes) {
-        match bpp {
-            8 => rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 0xff]),
-            24 => rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0xff]),
-            32 => rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]),
-            _ => unreachable!("validated above"),
+    let image_subtype = u16::from_le_bytes([data[8], data[9]]);
+    let pixel_count = width as usize * height as usize;
+    let mut rgba = vec![0u8; pixel_count * 4];
+    let dst_pixels = rgba.as_chunks_mut::<4>().0;
+    match bpp {
+        8 => {
+            for (out, &gray) in dst_pixels.iter_mut().zip(pixels.iter()) {
+                *out = [gray, gray, gray, 0xff];
+            }
         }
+        24 => {
+            for (out, bgr) in dst_pixels.iter_mut().zip(pixels.chunks_exact(3)) {
+                *out = [bgr[2], bgr[1], bgr[0], 0xff];
+            }
+        }
+        32 => {
+            if image_subtype == 7 {
+                for (out, bgra) in dst_pixels.iter_mut().zip(pixels.as_chunks::<4>().0.iter()) {
+                    *out = [bgra[2], bgra[1], bgra[0], 0xff];
+                }
+            } else {
+                for (out, bgra) in dst_pixels.iter_mut().zip(pixels.as_chunks::<4>().0.iter()) {
+                    *out = [bgra[2], bgra[1], bgra[0], bgra[3]];
+                }
+            }
+        }
+        _ => unreachable!("validated above"),
     }
     Ok(DecodedImage {
         width,
@@ -402,7 +592,10 @@ fn decode_scrambled_bgi_pixels(
 
 pub fn probe_image(buf: &[u8]) -> Result<ImageInfo> {
     let format = detect_image_format(buf);
-    if format == ImageFormat::CompressedBg {
+    if matches!(
+        format,
+        ImageFormat::CompressedBg | ImageFormat::CompressedBgMt
+    ) {
         let cbg = parse_cbg_metadata(buf)?;
         Ok(ImageInfo {
             width: Some(cbg.width),
@@ -432,6 +625,33 @@ pub fn probe_image(buf: &[u8]) -> Result<ImageInfo> {
 }
 
 pub fn parse_cbg_metadata(buf: &[u8]) -> Result<CbgMetadata> {
+    if buf.starts_with(b"CompressedBG_MT\0") {
+        if buf.len() < 0x30 {
+            return Err(EthornellError::Parse(
+                "truncated CompressedBG_MT header".into(),
+            ));
+        }
+        let mut cursor = Cursor::new(&buf[0x10..0x20]);
+        let width = cursor.read_u32::<LittleEndian>()?;
+        let height = cursor.read_u32::<LittleEndian>()?;
+        let _stripe_height = cursor.read_u32::<LittleEndian>()?;
+        let bpp = cursor.read_u32::<LittleEndian>()?;
+        return Ok(CbgMetadata {
+            width,
+            height,
+            bpp,
+            image_subtype: 0,
+            embedded_point_flag: 0,
+            embedded_x: 0,
+            embedded_y: 0,
+            version: None,
+            intermediate_length: None,
+            encoded_length: None,
+            key: None,
+            checksum: None,
+            xor_check: None,
+        });
+    }
     if !buf.starts_with(b"CompressedBG___") {
         return Err(EthornellError::UnsupportedFormat(
             "missing CompressedBG___ header".into(),
@@ -529,6 +749,53 @@ mod tests {
         assert_eq!(
             decode_image(data.get_ref()).unwrap().rgba,
             vec![10, 20, 30, 40]
+        );
+    }
+
+    fn indexed_bmp(height: i32, pixels: &[u8]) -> Vec<u8> {
+        let mut data = vec![0u8; 54];
+        data[..2].copy_from_slice(b"BM");
+        data[10..14].copy_from_slice(&1078u32.to_le_bytes());
+        data[14..18].copy_from_slice(&40u32.to_le_bytes());
+        data[18..22].copy_from_slice(&3i32.to_le_bytes());
+        data[22..26].copy_from_slice(&height.to_le_bytes());
+        data[26..28].copy_from_slice(&1u16.to_le_bytes());
+        data[28..30].copy_from_slice(&8u16.to_le_bytes());
+        data.extend([0, 0, 255, 0].repeat(256));
+        data.extend_from_slice(pixels);
+        let size = data.len() as u32;
+        data[2..6].copy_from_slice(&size.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn bmp_mask_uses_palette_indices_as_gray_levels() {
+        let expected = [0, 64, 255, 32, 128, 192].map(|v| [v, v, v, 255]);
+        for data in [
+            indexed_bmp(2, &[32, 128, 192, 99, 0, 64, 255, 99]),
+            indexed_bmp(-2, &[0, 64, 255, 99, 32, 128, 192]),
+        ] {
+            assert_eq!(bmp_native_bitmap_format(&data).unwrap(), 3);
+            let image = decode_image(&data).unwrap();
+            assert_eq!((image.width, image.height), (3, 2));
+            assert_eq!(image.rgba, expected.concat());
+        }
+    }
+
+    #[test]
+    fn bmp_mask_requires_every_pixel_of_the_last_row() {
+        let data = indexed_bmp(2, &[32, 128, 192, 99, 0, 64]);
+        assert!(decode_image(&data).is_err());
+    }
+
+    #[test]
+    fn rle8_bmp_uses_its_color_palette() {
+        let mut data = indexed_bmp(1, &[3, 64, 0, 1]);
+        data[30..34].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(bmp_native_bitmap_format(&data).unwrap(), 1);
+        assert_eq!(
+            decode_image(&data).unwrap().rgba,
+            [255, 0, 0, 255].repeat(3)
         );
     }
 

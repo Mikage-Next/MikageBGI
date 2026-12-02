@@ -89,12 +89,12 @@ impl Vm {
         vm.native_abi_profile = self.native_abi_profile;
         vm.modern_pointer_tags = self.modern_pointer_tags;
         vm.graph_text_encoding = self.graph_text_encoding;
+        vm.game_encodings = self.game_encodings;
         vm.system80_shared = Arc::clone(&self.system80_shared);
         vm.system81_shared = Arc::clone(&self.system81_shared);
         vm.heap_ptr = self.heap_ptr;
-        vm.record_tables = self.record_tables.clone();
+        // The record tables move with process memory as threads run.
         vm.next_record_table_handle = self.next_record_table_handle;
-        vm.indexed_record_tables = self.indexed_record_tables.clone();
         vm.next_indexed_record_handle = self.next_indexed_record_handle;
         vm.script_records = self.script_records.clone();
         vm.string_hash_tables = self.string_hash_tables.clone();
@@ -655,19 +655,25 @@ fn hand_over_memory(source: &mut Vm, destination: &mut Vm) {
     destination.memory = live;
     destination.local_window_scratch = scratch;
 
+    exchange_memory_shadows(&mut source.mem_values, &mut destination.mem_values);
+    exchange_memory_shadows(&mut source.guest_strings, &mut destination.guest_strings);
+}
+
+fn exchange_memory_shadows<T>(
+    source: &mut std::collections::BTreeMap<u32, T>,
+    destination: &mut std::collections::BTreeMap<u32, T>,
+) {
     let local_keys = LOCAL_MEMORY_BASE..HEAP_MEMORY_BASE as u32;
     let source_locals = source
-        .mem_values
         .extract_if(local_keys.clone(), |_, _| true)
         .collect::<Vec<_>>();
     let destination_locals = destination
-        .mem_values
         .extract_if(local_keys, |_, _| true)
         .collect::<Vec<_>>();
-    std::mem::swap(&mut source.mem_values, &mut destination.mem_values);
-    destination.mem_values.extend(destination_locals);
-    source.mem_values.clear();
-    source.mem_values.extend(source_locals);
+    std::mem::swap(source, destination);
+    destination.extend(destination_locals);
+    source.clear();
+    source.extend(source_locals);
 }
 
 /// A thread's own local region, out of its parked copy or its buffer (a new
@@ -1088,6 +1094,48 @@ mod tests {
             &child.memory[(LOCAL_MEMORY_BASE + crate::CODE_WINDOW_OFFSET) as usize..][..code.len()],
             &code,
         );
+    }
+
+    #[test]
+    fn record_tables_move_between_threads_without_idle_snapshots() {
+        let mut root = Vm::new();
+        let slot = root.alloc_heap(4);
+        let indexed_slot = root.alloc_heap(4);
+        let source = root.alloc_heap(8192);
+        let destination = root.alloc_heap(8192);
+        let key = Value::Str("shared record".into());
+        root.write_int(source, 2, 0x1234_5678).unwrap();
+        root.sys_record_table_open(slot, 8192).unwrap();
+        let handle = root.read_int(slot, 2).unwrap();
+        root.sys_record_table_copy(handle, key.clone(), source).unwrap();
+        root.sys_indexed_record_open(indexed_slot, 2, 8192).unwrap();
+        let indexed = root.read_int(indexed_slot, 2).unwrap();
+        root.sys_indexed_record_push(indexed, source).unwrap();
+
+        let program = ethornell_script::parse_bp_program(None, &[0x17]);
+        root.start_async_program_with_args(Value::Program(Arc::new(program)), Vec::new(), false)
+            .unwrap();
+        let mut child = root.async_tasks.pop().unwrap().vm;
+        assert!(child.record_tables.is_empty());
+        assert!(child.indexed_record_tables.is_empty());
+
+        transfer_async_shared_state(&mut root, &mut child);
+        assert!(root.record_tables.is_empty());
+        assert!(root.indexed_record_tables.is_empty());
+        assert_eq!(
+            child.sys_record_table_fetch(destination, handle, key, 0).unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(child.read_int(destination, 2).unwrap(), 0x1234_5678);
+        assert_eq!(child.sys_indexed_record_load(destination, indexed, 0).unwrap(), 0);
+        assert_eq!(child.read_int(destination, 2).unwrap(), 0x1234_5678);
+        assert_eq!(child.sys_indexed_record_remove(indexed, 0, 1), 0);
+
+        transfer_async_shared_state(&mut child, &mut root);
+        assert!(child.record_tables.is_empty());
+        assert!(child.indexed_record_tables.is_empty());
+        assert_eq!(root.record_tables.len(), 1);
+        assert_eq!(root.sys_indexed_record_load(destination, indexed, 0).unwrap(), 2);
     }
 
     #[test]

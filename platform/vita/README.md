@@ -18,7 +18,10 @@ Output: `player/target/armv7-sony-vita-newlibeabihf/release/ethornell_vita.vpk`.
 Install using VitaShell. Copy the original game into
 `ux0:data/ethornell/game/` and a Japanese/CJK TrueType font to
 `ux0:data/ethornell/font.ttf`. Saves are separate at `ux0:data/ethornell/saves/`;
-diagnostics are in `player.log`.
+diagnostics are in `player.log`. Put the optional
+[`config.toml`](../../README.md#game-configuration) inside `game/` beside the archives.
+An automatically selected BP API set is stored as
+`ux0:data/ethornell/saves/api-profile-<fingerprint>.toml`.
 
 Left stick moves the pointer: a light tilt for buttons, full tilt crosses
 the screen in under a second. Cross clicks, Circle sends Escape, Square
@@ -38,7 +41,11 @@ at most 64 KiB. If the primary heap is fragmented, a separate CDRAM allocator
 provides up to eight reusable pools of at most 16 MiB each, subject to the
 memory GXM has left available. Movie soundtracks remain enabled. MPEG video
 uses software decoding; these memory changes do not guarantee real-time
-720p playback on Vita.
+720p playback on Vita. MP4 H.264/AVC streams use Vita's hardware `SceVideodec`
+decoder (8-bit 4:2:0 progressive Baseline/Main/High streams within hardware
+limits, using physically contiguous memory with CDRAM fallback) and fall back
+automatically to software `rust_h264` decoding when a stream or decoder state
+is unsupported.
 Thread handover stages only nonzero prefixes and clears only the outgoing
 used tails. Indexed VM memory writes track conservative prefix bounds, so a
 handover scans only possibly used bytes; unrestricted mutable Vec access falls

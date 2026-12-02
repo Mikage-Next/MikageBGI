@@ -493,9 +493,17 @@ impl FilePolicy {
         }
         Ok(dir)
     }
+    #[cfg(all(test, unix))]
     pub fn open_manager(&self) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+        self.open_manager_with_encoding(encoding_rs::SHIFT_JIS)
+    }
+
+    pub fn open_manager_with_encoding(
+        &self,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
         #[cfg(any(feature="nfs",feature="smb"))]
-        if let Some(net)=&self.network {return net.manager(&self.resource);}
+        if let Some(net)=&self.network {return net.manager(&self.resource, encoding);}
 
         use std::io::{Read, Seek, SeekFrom};
         let mut files = Vec::new();
@@ -530,10 +538,11 @@ impl FilePolicy {
             },
         )?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        ethornell_archive::ResourceManager::from_authorized_files_with_limits(
+        ethornell_archive::ResourceManager::from_authorized_files_with_encoding(
             self.resource.clone(),
             files,
             ethornell_archive::ResourceBudget::android(),
+            encoding,
         )
     }
     pub fn new(resource: &Path, user: &Path) -> io::Result<Self> {
@@ -553,11 +562,28 @@ impl FilePolicy {
                     },
                 },
             };
-            // Resolve a host-authorized alias once (e.g. /sdcard or macOS
-            // /var), then bind every canonical component without following
-            // links. A replaced ancestor cannot redirect the subsequent open.
-            let absolute = path.canonicalize().map_err(|e| policy_error(stage, e))?;
-            let expected = std::fs::metadata(&absolute).map_err(|e| policy_error(stage + 1, e))?;
+            // Resolve a host-authorized alias once, such as /sdcard or /var.
+            let absolute = path.canonicalize().map_err(|e|policy_error(stage,e))?;
+            let expected = std::fs::metadata(&absolute).map_err(|e|policy_error(stage+1,e))?;
+            let validate_root = |dir: std::fs::File| -> io::Result<std::fs::File> {
+                let bound = dir.metadata().map_err(|e| policy_error(stage + 5, e))?;
+                if !bound.is_dir() || (bound.dev(), bound.ino()) != (expected.dev(), expected.ino()) {
+                    return Err(policy_error(stage + 6, io::Error::from(io::ErrorKind::PermissionDenied)));
+                }
+                Ok(dir)
+            };
+
+            // The iOS sandbox permits opening the final directory in the app's
+            // container but can deny directory descriptors for its ancestors.
+            if cfg!(target_os = "ios") {
+                let dir = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&absolute)
+                    .map_err(|e| policy_error(stage + 4, e))?;
+                return Ok((absolute, validate_root(dir)?));
+            }
+
             // Android's /data and /data/user/0 can be execute-only to an app.
             // O_RDONLY would require unrelated ancestor listing permission.
             // O_PATH retains only traversal capability; nofollow still rejects
@@ -629,25 +655,10 @@ impl FilePolicy {
                 }
             }
             let dot = CString::new(".").unwrap();
-            let fd = unsafe {
-                libc::openat(
-                    dir.as_raw_fd(),
-                    dot.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return Err(policy_error(stage + 4, io::Error::last_os_error()));
-            }
-            let dir = unsafe { std::fs::File::from_raw_fd(fd) };
-            let bound = dir.metadata().map_err(|e| policy_error(stage + 5, e))?;
-            if !bound.is_dir() || (bound.dev(), bound.ino()) != (expected.dev(), expected.ino()) {
-                return Err(policy_error(
-                    stage + 6,
-                    io::Error::from(io::ErrorKind::PermissionDenied),
-                ));
-            }
-            Ok((normalized, dir))
+            let fd = unsafe {libc::openat(dir.as_raw_fd(),dot.as_ptr(),libc::O_RDONLY|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)};
+            if fd<0 {return Err(policy_error(stage+4,io::Error::last_os_error()));}
+            let dir = unsafe {std::fs::File::from_raw_fd(fd)};
+            Ok((normalized, validate_root(dir)?))
         }
         let (resource, resource_dir) = open_root(resource, 101)?;
         let (user, user_dir) = open_root(user, 111)?;
@@ -1084,7 +1095,10 @@ impl FilePolicy {
     pub fn read_resource(&self, _: &str, _: u64) -> io::Result<Vec<u8>> {
         Self::unavailable()
     }
-    pub fn open_manager(&self) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+    pub fn open_manager_with_encoding(
+        &self,
+        _encoding: &'static encoding_rs::Encoding,
+    ) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
         Err(ethornell_core::EthornellError::Io(io::Error::new(
             io::ErrorKind::Unsupported,
             "restricted host IO unsupported",
@@ -1702,7 +1716,7 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
     fn execute_only_ancestor_does_not_require_directory_listing_permission() {
         use std::os::unix::fs::PermissionsExt;
         let (base, p) = roots("execute-only");
