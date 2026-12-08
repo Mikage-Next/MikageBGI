@@ -71,6 +71,7 @@ pub unsafe extern "C" fn ethornell_console_create(
             font_face_index: 0,
             fallback_font: None,
             gbk: false,
+            hidpi_text: false,
             backend: 0,
             strict: true,
             trace: false,

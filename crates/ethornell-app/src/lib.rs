@@ -59,6 +59,7 @@ mod host_dialog;
 mod host_installer;
 pub mod host_runtime;
 mod input_state;
+pub mod launcher_settings;
 mod mp4_movie;
 mod native_background;
 mod native_background_effect;
@@ -183,6 +184,7 @@ fn run_window(
     _: Option<String>,
     _: Option<Vec<u8>>,
     _: Option<RuntimeEngine>,
+    _: bool,
 ) -> Result<()> {
     Err(EthornellError::Other(
         "desktop frontend disabled; use HostRuntime".into(),
@@ -436,6 +438,7 @@ const CONFIRMED_TITLE_LEN: usize = 26272;
 pub struct AppConfig {
     /// Overrides the BCS code page from the environment or game configuration.
     pub text_encoding: Option<TextEncoding>,
+    pub hidpi_text: bool,
     pub game_root: GameRoot,
     pub trace: bool,
     pub fail_on_stub: bool,
@@ -542,7 +545,14 @@ pub fn run(config: AppConfig) -> Result<()> {
         if let Some(runtime) = runtime.as_mut() {
             runtime.use_host_clock();
         }
-        run_window("ethornell-rs runtime", image, text, bgm.ok(), runtime)
+        run_window(
+            "ethornell-rs runtime",
+            image,
+            text,
+            bgm.ok(),
+            runtime,
+            config.hidpi_text,
+        )
     }
 }
 
@@ -555,6 +565,7 @@ pub fn view_image_file(path: &Path) -> Result<()> {
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -1122,6 +1133,8 @@ struct RuntimeTraceApi {
     window_surface_height: i32,
     engine_time_ms: u64,
     presentation_state: i32,
+    #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+    presentation_requested: bool,
     performance_profile: RuntimePerformanceProfile,
     /// Host-only: time from each native dispatch to the next, by call.
     pub(crate) native_timing: NativeTiming,
@@ -1657,6 +1670,8 @@ impl RuntimeTraceApi {
             window_surface_height: 0,
             engine_time_ms: 0,
             presentation_state: 0,
+            #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+            presentation_requested: false,
             performance_profile: RuntimePerformanceProfile::default(),
             native_timing: NativeTiming::default(),
             graphics_capabilities: None,
@@ -23931,6 +23946,11 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
     }
 
     fn presentation_state(&mut self) -> i32 {
+        #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+        {
+            // A script can wait for the next present even if the scene is static.
+            self.presentation_requested = true;
+        }
         self.presentation_state
     }
 
@@ -31881,11 +31901,12 @@ pub fn view_resource_image(game_root: GameRoot, name: String) -> Result<()> {
         Some(name),
         None,
         None,
+        false,
     )
 }
 
 pub fn run_text_test(text: String) -> Result<()> {
-    run_window("ethornell-rs text-test", None, Some(text), None, None)
+    run_window("ethornell-rs text-test", None, Some(text), None, None, false)
 }
 
 fn load_runtime_image(manager: &ResourceManager) -> Result<DecodedImage> {

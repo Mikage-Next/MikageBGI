@@ -18,6 +18,7 @@ use std::{
     },
 };
 const ABI: u32 = 1;
+const CONFIG_HIDPI_TEXT: u32 = 1 << 3;
 const ARG: i32 = -1;
 const HANDLE: i32 = -2;
 const BAD_ABI: i32 = -3;
@@ -351,7 +352,7 @@ pub unsafe extern "C" fn ethornell_android_create(config: *const ConfigV1, out: 
             return fail(BAD_ABI, "unsupported ABI version");
         }
         if config.reserved != [0; 4]
-            || config.flags & !7 != 0
+            || config.flags & !(7 | CONFIG_HIDPI_TEXT) != 0
             || config.text_encoding > 1
             || config.backend > 2
         {
@@ -386,6 +387,7 @@ pub unsafe extern "C" fn ethornell_android_create(config: *const ConfigV1, out: 
             font_face_index: config.font_face_index,
             fallback_fonts: mikage::take_fallback_fonts(),
             gbk: config.text_encoding == 1,
+            hidpi_text: config.flags & CONFIG_HIDPI_TEXT != 0,
             backend: config.backend,
             strict: config.flags & 1 != 0,
             trace: config.flags & 2 != 0,

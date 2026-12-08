@@ -80,6 +80,28 @@ fn surface_configuration(
     })
 }
 
+fn configure_surface(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) {
+    surface.configure(device, config);
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+
+        // Tag the encoded SDR output for ColorSync without changing the
+        // attachment's format or the game's gamma-space blend math.
+        // SAFETY: the HAL guard keeps the live surface borrowed while its
+        // layer is locked. Changing the color space does not replace the layer.
+        if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
+            && let Some(space) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+        {
+            surface.render_layer().lock().setColorspace(Some(&space));
+        }
+    }
+}
+
 struct TextureRecord {
     texture: wgpu::Texture,
     linear_bind_group: wgpu::BindGroup,
@@ -209,6 +231,8 @@ pub struct Renderer<'w> {
     virtual_width: f32,
     virtual_height: f32,
     surface_suspended: bool,
+    presentation_pending: bool,
+    texture_uploads_pending: bool,
     gpu_fault: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -288,7 +312,7 @@ impl<'w> Renderer<'w> {
             device.limits().max_texture_dimension_2d,
         )?;
         let format = config.format;
-        surface.configure(&device, &config);
+        configure_surface(&surface, &device, &config);
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ethornell-texture-layout"),
@@ -440,6 +464,8 @@ impl<'w> Renderer<'w> {
             virtual_width: 1280.0,
             virtual_height: 720.0,
             surface_suspended: false,
+            presentation_pending: true,
+            texture_uploads_pending: false,
             gpu_fault,
         };
         renderer.check_gpu()?;
@@ -546,7 +572,10 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn set_presentation_scale(&mut self, scale: PresentationScale) {
-        self.presentation_scale = scale;
+        if self.presentation_scale != scale {
+            self.presentation_scale = scale;
+            self.invalidate_presentation();
+        }
     }
 
     /// Game-to-surface scale (x, y) and offset (x, y).
@@ -561,8 +590,12 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn set_virtual_size(&mut self, width: f32, height: f32) {
-        self.virtual_width = width.max(1.0);
-        self.virtual_height = height.max(1.0);
+        let (width, height) = (width.max(1.0), height.max(1.0));
+        if (self.virtual_width, self.virtual_height) != (width, height) {
+            self.virtual_width = width;
+            self.virtual_height = height;
+            self.invalidate_presentation();
+        }
     }
 
     pub fn surface_size(&self) -> (u32, u32) {
@@ -627,6 +660,7 @@ impl<'w> Renderer<'w> {
             .ok_or_else(|| EthornellError::Other("texture ID space exhausted".into()))?;
         let record = self.create_texture_record(image, known_opaque);
         self.textures.insert(id, record);
+        self.texture_uploads_pending = true;
         Ok(TextureHandle {
             id,
             width: image.width,
@@ -683,6 +717,9 @@ impl<'w> Renderer<'w> {
             let record = self.create_texture_record(image, known_opaque);
             self.textures.insert(handle.id, record);
         }
+        self.texture_uploads_pending = true;
+        // A video sample or bitmap write can update pixels under the same ID.
+        self.invalidate_presentation();
         Ok(TextureHandle {
             id: handle.id,
             width: image.width,
@@ -691,7 +728,9 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn remove_texture(&mut self, texture: TextureId) {
-        self.textures.remove(&texture);
+        if self.textures.remove(&texture).is_some() {
+            self.invalidate_presentation();
+        }
         self.text_cache.retain(|_, handle| handle.id != texture);
     }
 
@@ -802,6 +841,22 @@ impl<'w> Renderer<'w> {
         );
     }
 
+    /// Request a new frame after the window system invalidates its contents.
+    pub fn invalidate_presentation(&mut self) {
+        self.presentation_pending = true;
+    }
+
+    pub fn needs_present(&self) -> bool {
+        self.presentation_pending && !self.surface_suspended
+    }
+
+    /// Submit queued texture writes without acquiring or presenting a drawable.
+    pub fn flush_texture_uploads(&mut self) {
+        if std::mem::take(&mut self.texture_uploads_pending) {
+            self.queue.submit([]);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if let Err(err) = self.try_resize(width, height) {
             tracing::warn!(%err, "renderer resize rejected");
@@ -817,12 +872,17 @@ impl<'w> Renderer<'w> {
         validate_surface_size(width, height, self.device.limits().max_texture_dimension_2d)?;
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        configure_surface(&self.surface, &self.device, &self.config);
         self.surface_suspended = false;
+        self.invalidate_presentation();
         Ok(())
     }
 
     pub fn submit(&mut self, commands: &[RenderCommand]) {
+        if self.commands == commands {
+            return;
+        }
+        self.invalidate_presentation();
         self.commands.clear();
         for command in commands {
             if let RenderCommand::Clear { color } = command {
@@ -837,20 +897,29 @@ impl<'w> Renderer<'w> {
         }
     }
 
-    pub fn render(&mut self) -> Result<()> {
+    /// Present the submitted frame. With `hidpi_text`, rasterize text at the
+    /// viewport scale (up to 2×) while drawing it in game coordinates.
+    pub fn render(&mut self, hidpi_text: bool) -> Result<()> {
+        self.render_frame(hidpi_text).map(|_| ())
+    }
+
+    /// Attempt to render a frame and report whether it was submitted for presentation.
+    pub fn render_frame(&mut self, hidpi_text: bool) -> Result<bool> {
         self.check_gpu()?;
         if self.surface_suspended {
-            return Ok(());
+            return Ok(false);
         }
+        // Keep pending work across surface loss and temporary unavailability.
+        self.invalidate_presentation();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                configure_surface(&self.surface, &self.device, &self.config);
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 return Err(EthornellError::Other("surface validation failed".into()));
@@ -872,6 +941,8 @@ impl<'w> Renderer<'w> {
             })
             .collect();
         draw_commands.sort_by_key(|(z, _)| *z);
+        let (scale_x, scale_y, _, _) = self.viewport();
+        let raster_scale = text_raster_scale(hidpi_text, scale_x, scale_y);
         for (_, command) in draw_commands {
             let (
                 texture,
@@ -944,7 +1015,17 @@ impl<'w> Renderer<'w> {
                     clip,
                     ..
                 } => {
-                    let key = TextCacheKey::new(&text, size, line_height, color, &styles, glow);
+                    let raster_size = size * raster_scale;
+                    let raster_pitch = line_height.map(|pitch| pitch * raster_scale);
+                    let raster_glow = glow.map(|glow| glow.at_raster_scale(raster_scale));
+                    let key = TextCacheKey::new(
+                        &text,
+                        raster_size,
+                        raster_pitch,
+                        color,
+                        &styles,
+                        raster_glow,
+                    );
                     active_text_keys.insert(key.clone());
                     let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {
                         handle
@@ -954,13 +1035,13 @@ impl<'w> Renderer<'w> {
                             &self.font,
                             &self.font_fallback,
                             &text,
-                            size,
-                            line_height,
+                            raster_size,
+                            raster_pitch,
                             color,
                             &styles,
                             None,
                         );
-                        if let Some(glow) = glow {
+                        if let Some(glow) = raster_glow {
                             image = apply_text_glow(&image, glow);
                         }
                         let handle = self.insert_rgba(&image)?;
@@ -971,8 +1052,8 @@ impl<'w> Renderer<'w> {
                         handle.id,
                         x,
                         y,
-                        handle.width as f32,
-                        handle.height as f32,
+                        handle.width as f32 / raster_scale,
+                        handle.height as f32 / raster_scale,
                         0.0,
                         0.0,
                         handle.width as f32,
@@ -1149,8 +1230,11 @@ impl<'w> Renderer<'w> {
             }
         }
         self.queue.submit(Some(encoder.finish()));
+        self.texture_uploads_pending = false;
         self.queue.present(frame);
-        Ok(())
+        self.presentation_pending = false;
+        tracing::trace!("presented window frame");
+        Ok(true)
     }
 
     fn game_clip_to_scissor(&self, clip: [f32; 4]) -> Option<(u32, u32, u32, u32)> {
