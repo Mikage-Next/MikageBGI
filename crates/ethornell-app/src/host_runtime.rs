@@ -1202,7 +1202,12 @@ impl RuntimeEngine {
         encoding: GameEncodings,
     ) -> Result<Self> {
         let (profile, pending_api_profile) = confirmed_native_profile(&manager, script, bytes)?;
-        let program = ethornell_script::parse_bp_program_profile(Some(script.into()),bytes,profile.abi);
+        let program = ethornell_script::parse_bp_program_with_layout(
+            Some(script.into()),
+            bytes,
+            profile.abi,
+            profile.getchar_layout(),
+        );
         let mut vm = ethornell_vm::Vm::with_main_thread_regions(
             profile.main_code_bytes,
             profile.main_data_bytes,
@@ -1219,6 +1224,7 @@ impl RuntimeEngine {
                 api.configure_for_dialect(program.dialect);
                 api.configure_native_sound_channels(profile.se_channels);
                 api.bp_profile=profile.abi;
+                api.getchar_layout = profile.getchar_layout();
                 if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
                 api.modern_gradient_blur = profile.modern_gradient_blur;
                 api
