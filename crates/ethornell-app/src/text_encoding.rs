@@ -43,6 +43,12 @@ impl TextEncoding {
 pub(crate) struct GameEncodings {
     pub system_nls: TextEncoding,
     pub nls: Option<TextEncoding>,
+    /// Mikage: code page of text passed to the graph drawing calls when it
+    /// differs from `system_nls`. The hosted GBK switch sets it, as it did
+    /// before `config.toml`: Chinese patches re-encode the display literals
+    /// in their BP system programs (the message caret, menu labels) as GBK
+    /// and keep CP932 archive names.
+    pub display: Option<TextEncoding>,
 }
 
 impl GameEncodings {
@@ -68,6 +74,7 @@ impl GameEncodings {
         Ok(Self {
             system_nls: read_encoding("system_nls")?.unwrap_or_default(),
             nls: read_encoding("nls")?,
+            display: None,
         })
     }
 
@@ -107,6 +114,19 @@ impl GameEncodings {
 
     pub(crate) fn configure_vm(self, vm: &mut ethornell_vm::Vm) {
         vm.set_game_encodings(self.system(), self.scenario());
+        if let Some(display) = self.display {
+            vm.set_graph_text_encoding(display.resolve());
+        }
+    }
+
+    /// Mikage: the hosted GBK switch, for a game without its own `nls`.
+    pub(crate) fn apply_hosted_gbk(&mut self) {
+        if self.nls.is_none() {
+            self.nls = Some(TextEncoding::Gbk);
+            if self.system_nls == TextEncoding::ShiftJis {
+                self.display = Some(TextEncoding::Gbk);
+            }
+        }
     }
 }
 

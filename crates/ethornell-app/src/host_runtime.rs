@@ -317,8 +317,8 @@ impl HostRuntime {
             EthornellError::Other(format!("host_policy:301:{}", e.raw_os_error().unwrap_or(0)))
         })?;
         let mut encoding = GameEncodings::from_file(policy.read_loose("bgi-resource/config.toml"))?;
-        if config.gbk && encoding.nls.is_none() {
-            encoding.nls = Some(TextEncoding::Gbk);
+        if config.gbk {
+            encoding.apply_hosted_gbk();
         }
         #[cfg(target_os = "ios")]
         let font_fallback = FontFallback::ios(encoding.scenario() == encoding_rs::GBK, config.strict);
@@ -1877,6 +1877,35 @@ mod tests {
             assert!(!restarted.vm.halted);
             assert!(host.runtime.api.native_system.restart.is_none());
         });
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hosted_gbk_switch_draws_bp_literals_as_gbk_and_keeps_it_on_restart() {
+        // Mikage: the Chinese patch of Wonderful Everyday keeps CP932 archive
+        // names but re-encodes its caret literal as GBK 怓 (90 46), which its
+        // font draws as a triangle; read as CP932 it is 色.
+        let (root, mut host) = minimal_host_with("hosted-gbk-display", true, None);
+        assert_eq!(host.runtime.vm.system_encoding(), encoding_rs::SHIFT_JIS);
+        assert_eq!(host.runtime.vm.scenario_encoding(), encoding_rs::GBK);
+        assert_eq!(host.runtime.vm.graph_text_encoding(), encoding_rs::GBK);
+        host.runtime.api.native_system.bootstrap_request = Some((
+            None,
+            "system.arc".into(),
+            "ipl._bp".into(),
+        ));
+        let restarted = host.runtime.take_restart().unwrap();
+        assert_eq!(restarted.vm.graph_text_encoding(), encoding_rs::GBK);
+        drop(restarted);
+        drop(host);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // A game's own config.toml wins over the switch.
+        let (root, host) =
+            minimal_host_with("hosted-gbk-config", true, Some("[game]\nnls = \"gbk\""));
+        assert_eq!(host.runtime.vm.graph_text_encoding(), encoding_rs::SHIFT_JIS);
         drop(host);
         std::fs::remove_dir_all(root).unwrap();
     }
