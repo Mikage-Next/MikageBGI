@@ -5532,9 +5532,11 @@ pub mod opcodes {
     /// | 1 | `size_out` | ptr->u32 | Receives the entry count (destination given) or the required bytes (null destination). | writable, 4 bytes |
     /// | 2 | `archive` | string | Archive file path (relative to the game root or absolute). | any |
     ///
-    /// Returns: i32: 1 when the archive cannot be opened; on success the target pushes the native address of size_out (nonzero, not 1).
-    /// The ModernFused x64 profile (1400EBDF0 -> 1400BA1C0) instead returns
-    /// status 0 on success, for both the size query and the directory copy.
+    /// Returns: i32: 1 when the archive cannot be opened. On success BGI
+    /// 1.610/1.622 return the native address of size_out, Madokino 1.663.3
+    /// (499680 -> 474780) returns 1, and Lovepical 1.680 and the ModernFused
+    /// x64 profile return 0. Each build uses the same return convention for
+    /// the size query and the directory copy.
     ///
     /// Scheduling: continue
     ///
@@ -18448,9 +18450,13 @@ pub mod opcodes {
     };
     /// `B0:29` — `UserB0_29_SetEditPrintableInput`, BGI 1.622 handler `sub_4796F0`.
     ///
-    /// Enable or suppress printable character input in the edit control.
+    /// Set the edit subclass's ASCII-printable suppression flag (dword_566010).
     ///
-    /// Tab/Enter handling is kept.
+    /// Nonzero suppresses WM_CHAR codes 0x20..=0x7F in sub_4648D0; zero lets
+    /// them reach the Win32 EDIT control normally. Codes above 0x7F (DBCS
+    /// double-byte characters) always pass. Tab and Enter stay handled by the
+    /// subclass. The flag is global and persists across control creation, so
+    /// scripts may set it before B0:20.
     ///
     /// # ABI
     ///
@@ -18458,7 +18464,7 @@ pub mod opcodes {
     ///
     /// | # | Name | Type | Meaning | Range |
     /// |---|---|---|---|---|
-    /// | 0 | `enabled` | bool | Allow printable characters | any |
+    /// | 0 | `suppressed` | bool | Nonzero suppresses ASCII printable (0x20..=0x7F) characters | any |
     ///
     /// Returns: nothing
     ///
@@ -31389,9 +31395,9 @@ const USER_SET_EDIT_HIDE_ON_ENTER_PARAMETERS: &[NativeParameterSpec] = &[NativeP
     description: "When set, Enter returns focus and hides the control.",
 }];
 const USER_SET_EDIT_PRINTABLE_INPUT_PARAMETERS: &[NativeParameterSpec] = &[NativeParameterSpec {
-    name: "enabled",
+    name: "suppressed",
     kind: "BOOL",
-    description: "Allows or suppresses printable characters while preserving Tab/Enter handling.",
+    description: "Nonzero suppresses ASCII printable characters (0x20..=0x7F) while preserving Tab/Enter handling; zero allows normal typing.",
 }];
 const USER_SHOW_MESSAGE_PARAMETERS: &[NativeParameterSpec] = &[NativeParameterSpec {
     name: "message",

@@ -133,6 +133,13 @@ pub(super) struct HostServices {
     input_trace_count: u32,
 }
 impl HostServices {
+    pub(super) fn discard_requests_for_previous_vm(&mut self) {
+        self.events.retain(|event| event.request_id == 0);
+        self.pending.clear();
+        self.dialogs.clear();
+        self.retries.clear();
+    }
+
     pub(super) fn has_fatal_error(&self) -> bool {
         self.fatal.is_some()
     }
@@ -219,6 +226,23 @@ impl HostServices {
             text,
         });
         id
+    }
+}
+
+impl RuntimeTraceApi {
+    pub(super) fn configure_host_mode(&mut self, trace: bool) {
+        self.host.enabled = true;
+        self.host.input_trace = trace;
+        self.native_dialog_presentation = false;
+        // Desktop diagnostic environment knobs must not inject synthetic
+        // input or filesystem diagnostics in a host session.
+        self.debug_graph = false;
+        self.trace_render_tree = false;
+        self.auto_title_click = false;
+        self.auto_user_click = false;
+        self.title_compatibility_render_fallback = false;
+        self.legacy_scenario_mode_input = false;
+        self.call_coverage_enabled = false;
     }
 }
 
@@ -442,20 +466,9 @@ impl HostRuntime {
             })
         })?;
         runtime.use_host_clock();
-        runtime.api.host.enabled = true;
+        runtime.api.configure_host_mode(config.trace);
         runtime.api.native_timing.enabled = true;
         ethornell_vm::perf::enable();
-        runtime.api.host.input_trace = config.trace;
-        runtime.api.native_dialog_presentation = false;
-        // Desktop diagnostic environment knobs are not session configuration.
-        // None may inject synthetic input or filesystem diagnostics in a host.
-        runtime.api.debug_graph = false;
-        runtime.api.trace_render_tree = false;
-        runtime.api.auto_title_click = false;
-        runtime.api.auto_user_click = false;
-        runtime.api.title_compatibility_render_fallback = false;
-        runtime.api.legacy_scenario_mode_input = false;
-        runtime.api.call_coverage_enabled = false;
         let audio = if config.silent {
             None
         } else {
@@ -1215,6 +1228,7 @@ impl RuntimeEngine {
         );
         vm.set_native_abi_profile(profile.abi);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
+        vm.set_archive_enumeration_success_status(profile.archive_enumeration_success_status);
         encoding.configure_vm(&mut vm);
         vm.start(&program);
         Ok(Self {
@@ -1227,6 +1241,7 @@ impl RuntimeEngine {
                 api.getchar_layout = profile.getchar_layout();
                 if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
                 api.modern_gradient_blur = profile.modern_gradient_blur;
+                api.extended_icon_item_draw_disable = profile.extended_icon_item_draw_disable;
                 api
             },
             options: ethornell_vm::VmRunOptions {
@@ -1386,6 +1401,9 @@ mod tests {
         ethornell_core::init_tracing();
         let resource =
             PathBuf::from(std::env::var_os("ETHORNELL_RESTRICTED_REPRO_GAME").expect("game copy"));
+        let expected_notice = std::env::var("ETHORNELL_RESTRICTED_REPRO_ACK_MESSAGE")
+            .ok()
+            .filter(|message| !message.is_empty());
         // An explicitly supplied private user root permits cross-session
         // save/load repros. The default remains a disposable fresh root.
         let retained_user = std::env::var_os("ETHORNELL_RESTRICTED_REPRO_USER_ROOT").map(PathBuf::from);
@@ -1413,6 +1431,7 @@ mod tests {
             })?;
             host.scope(|host| -> Result<()> {
                 let mut input = HeadlessInputScript::from_env();
+                let mut notice_acknowledged = false;
                 let frames = parse_usize_env("ETHORNELL_RESTRICTED_REPRO_FRAMES")
                     .unwrap_or(2000)
                     .min(10000);
@@ -1447,22 +1466,37 @@ mod tests {
                             "restricted startup frame={frame}: {report:?}",
                         )));
                     }
-                    if let Some(event) = host
-                        .runtime
-                        .api
-                        .host
-                        .events
-                        .iter()
-                        .find(|event| event.kind == 2)
-                    {
+                    if host.runtime.api.quit_requested || host.runtime.normal_root_completion() {
                         return Err(EthornellError::Other(format!(
-                            "restricted startup prompt frame={frame}: {}",
-                            event.text,
+                            "restricted startup exited at frame={frame}: {}",
+                            host.diagnostics(),
                         )));
+                    }
+                    while let Some(event) = host.poll_event() {
+                        if event.kind != 2 {
+                            continue;
+                        }
+                        if !notice_acknowledged
+                            && event.code == 0
+                            && expected_notice.as_ref().is_some_and(|text| event.text.contains(text))
+                        {
+                            host.complete_request(event.request_id, 0)?;
+                            notice_acknowledged = true;
+                        } else {
+                            return Err(EthornellError::Other(format!(
+                                "restricted startup prompt frame={frame}: {}",
+                                event.text,
+                            )));
+                        }
                     }
                     if frame % 300 == 0 {
                         eprintln!("restricted startup frame={frame}: {}", host.diagnostics());
                     }
+                }
+                if expected_notice.is_some() && !notice_acknowledged {
+                    return Err(EthornellError::Other(
+                        "restricted startup did not show the expected notice".into(),
+                    ));
                 }
                 if let Some(path) = std::env::var_os("ETHORNELL_RESTRICTED_REPRO_SNAPSHOT") {
                     snapshot::write_runtime_snapshot(&host.runtime.api, Path::new(&path))?;
@@ -1631,7 +1665,6 @@ mod tests {
     #[test]
     fn native_host_routing_is_group_specific_and_nonhost_queries_fall_through() {
         let mut api = api();
-        // Sys80:E1 runs natively; take_restart re-enters ipl._bp.
         for (group, id) in [
             (0x80, 0xE1),
             (0x80, 0xFD),
@@ -1675,6 +1708,21 @@ mod tests {
                 "normalized SJIS string"
             );
         }
+    }
+    #[test]
+    #[cfg(unix)]
+    fn restart_cannot_launch_an_external_process_in_host_mode() {
+        let (root, mut host) = minimal_host("restart");
+        host.scope(|host| {
+            let api = &mut host.runtime.api;
+            for command in ["bgi-resource\\helper.exe", "C:\\other\\game.exe"] {
+                assert!(api.schedule_restart("bgi-resource\\", command, None).is_err());
+            }
+            assert!(api.native_system.bootstrap_request.is_none());
+            assert!(api.native_system.restart.is_none());
+        });
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     #[cfg(unix)]
@@ -1862,27 +1910,6 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn sys80_e1_restart_reruns_ipl_in_process_with_the_host_session() {
-        let (root, mut host) = minimal_host("e1-restart");
-        host.scope(|host| {
-            let api = &mut host.runtime.api;
-            ethornell_vm::SysApi::schedule_restart(api, "bgi-resource\\", "BGI.exe", None);
-            assert!(
-                host.runtime.take_restart().is_none(),
-                "waits for the old interpreter"
-            );
-            host.runtime.vm.halted = true;
-            let restarted = host.runtime.take_restart().unwrap();
-            assert!(restarted.api.host.enabled);
-            assert!(!restarted.vm.halted);
-            assert!(host.runtime.api.native_system.restart.is_none());
-        });
-        drop(host);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    #[cfg(unix)]
     fn hosted_gbk_switch_draws_bp_literals_as_gbk_and_keeps_it_on_restart() {
         // Mikage: the Chinese patch of Wonderful Everyday keeps CP932 archive
         // names but re-encodes its caret literal as GBK 怓 (90 46), which its
@@ -1930,9 +1957,13 @@ mod tests {
             "system.arc".into(),
             "ipl._bp".into(),
         ));
-        let restarted = host.runtime.take_restart().unwrap();
+        host.runtime.api.window_surface_width = 1920;
+        host.runtime.api.window_surface_height = 1080;
+        let restarted = host.scope(|host| host.runtime.take_restart().unwrap());
         assert_eq!(restarted.vm.system_encoding(), encoding_rs::GBK);
         assert_eq!(restarted.vm.scenario_encoding(), encoding_rs::UTF_8);
+        assert!(restarted.api.host.enabled);
+        assert_eq!(restarted.api.available_display_size(), (1920, 1080));
         drop(restarted);
         drop(host);
         std::fs::remove_dir_all(root).unwrap();

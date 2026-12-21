@@ -1155,7 +1155,8 @@ pub trait SysApi {
         _working_directory: &str,
         _command_line: &str,
         _error_message: Option<&str>,
-    ) {
+    ) -> VmResult<()> {
+        Ok(())
     }
 
     fn shell_open(&mut self, _target: &str) -> bool {
@@ -1299,7 +1300,8 @@ pub trait GraphApi {
     }
     fn register_decoded_graph_bitmap(&mut self,_bitmap:i32,_bytes:&[u8],_namespace:Option<&str>,_name:Option<&str>,_bg_store:bool) -> i32 {1}
 
-    /// 1.687 Graph92:94: peek/drain line-height DWORDs by layout token.
+    /// Graph92:94 (Modern, ModernFused and HaremKingdom): peek/drain
+    /// line-height DWORDs by layout token.
     fn text_line_height_record(&mut self, _token:i32, _drain:bool) -> Vec<i32> { Vec::new() }
     /// 1.687 Graph91:BD: configure one EEx item's natural-cubic path.
     fn configure_icon_path(&mut self, _args:[i32;10], _points:&[[i32;4]]) -> VmResult<i32> {
@@ -1971,6 +1973,11 @@ pub struct GraphInputRegion {
     /// current selection when this value is nonzero. Compact DCIPIcon has no
     /// corresponding source field and stores false here.
     pub current_selection_hit_excluded: bool,
+    /// Legacy host field name. For DCIPIconEx this is source item +0xC0
+    /// flags: bit 0x20 defers activation to MouseRelease, and on audited
+    /// 1.680 builds bit 0x40 creates the child Sprite with drawing disabled
+    /// (the hit-test Virtual remains independent). Compact DCIPIcon item
+    /// +0x38 is a direct key descriptor, not a flag word.
     pub flags: i32,
 }
 
@@ -2523,6 +2530,7 @@ fn placeholder_loaded_program(
 pub struct Vm {
     parallel_worker_index:Option<i32>,
     native_abi_profile: NativeAbiProfile,
+    archive_enumeration_success_status: Option<i32>,
     /// The bytecode revision of the thread's root program; it picks the
     /// pointer tags opcodes push.
     dialect: BpDialect,
@@ -4680,6 +4688,8 @@ impl Vm {
                     self.note_stub("graph", code, id);
                     return Err(VmError::UnknownDispatch { group: code, id });
                 }
+                let wave_master_icon_batch = (code, id) == (0x90, 0xb1)
+                    && self.native_abi_profile == NativeAbiProfile::WaveMaster;
                 let direct_version_result = self.try_version_graph(api,code,id,trace_events)?;
                 let result = if let Some(result) = direct_version_result { result } else if (code, id) == (0x92, 0x0e) && matches!(self.native_abi_profile, NativeAbiProfile::HoukagoFd | NativeAbiProfile::Modern | NativeAbiProfile::ModernFused) {
                     let pointer = self.pop_ptr()?;
@@ -4765,7 +4775,10 @@ impl Vm {
                     for index in 0..count {frames.push(self.read_int(table.wrapping_add(index as u32*4),2)? as i32);}
                     api.configure_background_frames(&frames,alpha)?;
                     Value::None
-                } else if code == 0x90 && matches!(id, 0xA0 | 0xA2 | 0xA3 | 0xB0 | 0xB1) {
+                } else if code == 0x90
+                    && matches!(id, 0xA0 | 0xA2 | 0xA3 | 0xB0 | 0xB1)
+                    && !wave_master_icon_batch
+                {
                     let opcode = NativeOpcode { group: code, id };
                     let args = self.take_dispatch_call_frame(code, id)?;
                     let request = self.decode_native_selection(api, opcode, &args)?;
@@ -5526,7 +5539,8 @@ impl Vm {
                         ));
                     }
                     Value::None
-                } else if matches!((code, id), (0x90, 0xb4) | (0x90, 0xb5)) {
+                } else if wave_master_icon_batch || matches!((code, id), (0x90, 0xb4) | (0x90, 0xb5)) {
+                    // WaveMaster 41A2D0 -> 41DDA0 draws the same 16-byte icon list.
                     // sub_47EC60/sub_47ECF0 pop records, count, then window.
                     // B4 consumes 16-byte records directly. B5 walks 64-byte
                     // extended records and projects DWORDs 0/4/8 plus -1 into
@@ -5544,7 +5558,8 @@ impl Vm {
                             "無効なウィンドウハンドルが指定されました".into(),
                         ));
                     }
-                    let stride = if id == 0xb4 { 16 } else { 64 };
+                    let extended = id == 0xb5;
+                    let stride = if extended { 64 } else { 16 };
                     let byte_len = count as usize * stride;
                     let _ = self.resolve_range(records_ptr, byte_len)?;
                     let mut records = Vec::with_capacity(count as usize);
@@ -5554,7 +5569,7 @@ impl Vm {
                             x: self.read_int(base, 2)? as i32,
                             y: self.read_int(base.wrapping_add(4), 2)? as i32,
                             bitmap: self.read_int(base.wrapping_add(8), 2)? as i32,
-                            parameter: if id == 0xb4 {
+                            parameter: if !extended {
                                 self.read_int(base.wrapping_add(12), 2)? as i32
                             } else {
                                 -1
@@ -7003,7 +7018,17 @@ impl Vm {
                             // not a base cancellation. Item procedures ignore it.
                             let completion = api.poll_native_selection(selection_id, &callbacks, !self.procedure_alive(terminal));
                             let Some(completion) = completion else { return Some(VmStopReason::WaitingForProcedure); };
-                            for value in &completion.values[..completion.count] { self.push_value(Value::Int(*value)); }
+                            let mut values = completion.values;
+                            if self.native_abi_profile == NativeAbiProfile::WaveMaster
+                                && installed.source_opcode == (NativeOpcode { group: 0x90, id: 0xb0 })
+                                && completion.count == 3
+                            {
+                                // 40C464 pushes selected index, then pointer X and Y.
+                                values.rotate_right(1);
+                            }
+                            for value in &values[..completion.count] {
+                                self.push_value(Value::Int(*value));
+                            }
                             self.thread.clear_current_procedure();
                             return None;
                         }
@@ -7150,6 +7175,10 @@ impl Vm {
             args.push(self.pop_value()?);
         }
         args.reverse();
+        if self.native_abi_profile == NativeAbiProfile::WaveMaster && (group, id) == (0xa0, 0x11) {
+            // WaveMaster takes a channel and an integer playback flag here.
+            return Ok(args);
+        }
         // The handlers' `char *` arguments (sub_48EA40) reach the host as
         // text whatever produced the pointer.
         let encoding = if matches!(group, 0x90..=0x92) {
@@ -7190,6 +7219,13 @@ impl Vm {
     fn modern_tags(&self) -> bool {
         self.modern_pointer_tags || self.dialect == BpDialect::V1678
     }
+
+    /// Set the executable's known Sys81:39 success status before startup.
+    /// None uses the selected ABI's existing return convention.
+    pub fn set_archive_enumeration_success_status(&mut self, status: Option<i32>) {
+        self.archive_enumeration_success_status = status;
+    }
+
 
     pub fn set_native_abi_profile(&mut self,profile:NativeAbiProfile) {
         self.native_abi_profile=profile;
@@ -10401,70 +10437,6 @@ impl Vm {
                     .message_auxiliary_input_mask = mask;
                 Value::None
             }
-            (0x81, 0x00) => {
-                if self.native_abi_profile != NativeAbiProfile::Amachoco {
-                    return Ok(None);
-                }
-                // sub_4F0A20 picks the native text codepage: 0 is CP932, 1
-                // UTF-8. This profile keeps native text in UTF-8 throughout,
-                // which is what every 1.678 script selects at boot.
-                let mode = self.pop_int()?;
-                if mode == 0 {
-                    tracing::warn!("script selected the CP932 native codepage; text stays UTF-8");
-                }
-                Value::Int(i32::from((0..=1).contains(&mode)))
-            }
-            (0x81, 0x66) => {
-                if self.native_abi_profile != NativeAbiProfile::Amachoco {
-                    return Ok(None);
-                }
-                // sub_4BA950 stores a window flag (dword_55DACC) and
-                // refreshes the native window; there is no window to refresh.
-                self.pop_int()?;
-                Value::None
-            }
-            (0x81, 0x67) => {
-                if self.native_abi_profile != NativeAbiProfile::Amachoco {
-                    return Ok(None);
-                }
-                // sub_4B77D0 copies the windowed client size that 81:64
-                // stores (sub_4B7770) into a two-dword buffer.
-                let destination = self.pop_ptr()?;
-                let (width, height) = api.windowed_client_size();
-                self.write_int(destination, 2, width as u32)?;
-                self.write_int(destination.wrapping_add(4), 2, height as u32)?;
-                Value::None
-            }
-            (0x81, 0x6c) => {
-                if self.native_abi_profile != NativeAbiProfile::Amachoco {
-                    return Ok(None);
-                }
-                // sub_4F74D0 takes an internal render size when its aspect
-                // matches the screen (0 for either means the screen size)
-                // and the call reports acceptance. The portable renderer
-                // scales to the device on its own, so every size is taken.
-                self.pop_int()?;
-                self.pop_int()?;
-                Value::Int(1)
-            }
-            (0x81, 0x21) => {
-                if self.native_abi_profile!=NativeAbiProfile::Amachoco {return Ok(None);}
-                // amachoco.exe's sub_4953A0 pops source then destination and
-                // converts the source from CP932 to UTF-8. Retain the decoded
-                // string as a shadow value so later BP copies and graph calls
-                // do not lose it by treating the pointer as an integer.
-                let source = self.pop_value()?;
-                let destination = self.pop_ptr()?;
-                let text = self.value_as_native_string_lossy(source)?;
-                let bytes=text.as_bytes();
-                let range=self.resolve_write_range(destination,bytes.len()+1)?;
-                self.memory[range.start..range.start+bytes.len()].copy_from_slice(bytes);
-                self.memory[range.start+bytes.len()]=0;
-                self.clear_shadow_values(destination,bytes.len()+1);
-                self.mem_values
-                    .insert(self.value_key(destination), Value::Str(text));
-                Value::None
-            }
             (0x81, 0x28) => self.sys81_open_stream(api)?,
             (0x81, 0x29) => self.sys81_close_stream()?,
             (0x81, 0x2a) => self.sys81_transfer_stream(api)?,
@@ -10688,15 +10660,16 @@ impl Vm {
                         self.clear_shadow_values(destination, packed.len());
                     }
                     self.write_int(required_destination, 2, output)?;
-                    // Triple Pairing x64: 1400EBDF0 -> 1400BA1C0 returns
-                    // status 0 on both successful passes, not size_out.
-                    // anmdef._bp tests this before loading the definitions.
-                    // Preserve the older 1.610/1.622 return-register ABI.
-                    Value::Int(if self.native_abi_profile == NativeAbiProfile::ModernFused {
-                        0
-                    } else {
-                        required_destination as i32
-                    })
+                    // An executable can supply a fixed success status for
+                    // both passes. Triple Pairing x64 uses zero by default.
+                    let status = self.archive_enumeration_success_status.unwrap_or_else(|| {
+                        if self.native_abi_profile == NativeAbiProfile::ModernFused {
+                            0
+                        } else {
+                            required_destination as i32
+                        }
+                    });
+                    Value::Int(status)
                 } else {
                     // Native failure returns before touching either output.
                     Value::Int(1)
@@ -12190,7 +12163,7 @@ impl Vm {
                     let directory = self.read_c_string(working_directory_ptr)?;
                     (format!("{directory}\\{command}"), directory)
                 };
-                api.schedule_restart(&working_directory, &command_line, error_message.as_deref());
+                api.schedule_restart(&working_directory, &command_line, error_message.as_deref())?;
                 self.scheduler_signal = Some(SchedulerSignal::TerminateInterpreter);
                 Value::None
             }
@@ -12610,6 +12583,7 @@ impl Vm {
 
     fn normalize_sound_string_args(&mut self, group: u8, id: u16) -> VmResult<()> {
         let positions_from_top: &[usize] = match (group, id) {
+            (0xa0, 0x11) if self.native_abi_profile == NativeAbiProfile::WaveMaster => &[],
             (0xa0, 0x11) => &[2, 3],
             // funcs_487CFE[0x12] -> sub_487280 converts source arguments
             // 2/3/4 through sub_48DF50. They are archive, diagnostic name,
@@ -15602,17 +15576,25 @@ mod tests {
             assert_eq!(vm.stack.pop(), Some(Value::Int(0x100)));
             assert_eq!(vm.read_int(0x100, 2).unwrap(), 0);
         }
-        vm.set_native_abi_profile(super::NativeAbiProfile::ModernFused);
-        for destination in [0, 0x200] {
-            vm.stack = vec![Value::Int(77), Value::Ptr(destination), Value::Ptr(0x100), Value::Str("animation.arc".into())];
-            vm.dispatch(&op, &mut api).unwrap();
-            assert_eq!(vm.stack, [Value::Int(77), Value::Int(0)]);
-            assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
-            assert_eq!(&vm.memory[0x200..0x200 + packed.len()], packed);
-            vm.stack = vec![Value::Ptr(destination), Value::Ptr(0x100), Value::Str("absent.arc".into())];
-            vm.dispatch(&op, &mut api).unwrap();
-            assert_eq!(vm.stack, [Value::Int(1)]);
-            assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+        for (profile, status, expected) in [
+            (NativeAbiProfile::Modern, None, 0x100),
+            (NativeAbiProfile::Modern, Some(0), 0),
+            (NativeAbiProfile::Modern, Some(1), 1),
+            (NativeAbiProfile::ModernFused, None, 0),
+        ] {
+            vm.set_native_abi_profile(profile);
+            vm.set_archive_enumeration_success_status(status);
+            for destination in [0, 0x200] {
+                vm.stack = vec![Value::Int(77), Value::Ptr(destination), Value::Ptr(0x100), Value::Str("animation.arc".into())];
+                vm.dispatch(&op, &mut api).unwrap();
+                assert_eq!(vm.stack, [Value::Int(77), Value::Int(expected)]);
+                assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+                assert_eq!(&vm.memory[0x200..0x200 + packed.len()], packed);
+                vm.stack = vec![Value::Ptr(destination), Value::Ptr(0x100), Value::Str("absent.arc".into())];
+                vm.dispatch(&op, &mut api).unwrap();
+                assert_eq!(vm.stack, [Value::Int(1)]);
+                assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+            }
         }
     }
 
@@ -18952,6 +18934,20 @@ mod tests {
     }
 
     #[test]
+    fn modern_profile_dispatches_graph_line_height_record() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::Modern);
+        assert_eq!(vm.effective_arg_count(0x92, 0x94), Some(2));
+        assert_eq!(vm.effective_output_count(0x92, 0x94), 1);
+        assert!(vm.effective_strict_support(super::NativeOpcode { group: 0x92, id: 0x94 }));
+        vm.stack = vec![Value::Int(0), Value::Int(7)];
+        let graph = test_instruction(0, 0x92, "grp3", vec![0x92, 0x94], Vec::new());
+        vm.dispatch(&graph, &mut TraceApi).unwrap();
+        // Unknown token: the host returns no values, so the count is zero.
+        assert_eq!(vm.stack, [Value::Int(0)]);
+    }
+
+    #[test]
     fn amachoco_modes_preserve_arguments_and_reject_invalid_values() {
         let mut vm = Vm::new();
         vm.set_native_abi_profile(super::NativeAbiProfile::Amachoco);
@@ -19243,6 +19239,18 @@ mod tests {
         assert_eq!(report.stop_reason, VmStopReason::Completed);
         assert_eq!(vm.stack, [Value::Int(0)]);
         assert_eq!(vm.read_int(destination, 2).unwrap(), 9);
+    }
+
+    #[test]
+    fn wave_master_bgm_control_preserves_integer_arguments() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(NativeAbiProfile::WaveMaster);
+        vm.stack.extend([Value::Int(2), Value::Int(1)]);
+
+        vm.normalize_sound_string_args(0xa0, 0x11).unwrap();
+        let args = vm.take_dispatch_call_frame(0xa0, 0x11).unwrap();
+
+        assert_eq!(args, [Value::Int(2), Value::Int(1)]);
     }
 
     #[test]

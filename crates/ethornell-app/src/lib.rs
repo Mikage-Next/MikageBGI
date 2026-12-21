@@ -61,6 +61,8 @@ mod host_installer;
 pub mod host_runtime;
 mod input_state;
 pub mod launcher_settings;
+#[cfg(all(target_os = "macos", feature = "desktop-window"))]
+mod macos_launcher;
 mod mp4_movie;
 mod native_background;
 mod native_background_effect;
@@ -179,15 +181,47 @@ mod window_icon;
 #[cfg(feature = "desktop-window")]
 use window::run_window;
 
+/// The selected font and its rendering fallback for a desktop window. The
+/// font session stays active until the window has closed.
+struct WindowFonts {
+    face: ab_glyph::FontArc,
+    fallback: ethornell_render::FontFallback,
+    _session: snapshot::FontSessionGuard,
+}
+
+impl WindowFonts {
+    fn from_face(face: ab_glyph::FontArc) -> Self {
+        let fallback = ethornell_render::FontFallback::system(&face);
+        let session = snapshot::enter_font_session_with_fallback(&face, Some(fallback.clone()));
+        Self {
+            face,
+            fallback,
+            _session: session,
+        }
+    }
+
+    #[cfg(feature = "desktop-window")]
+    fn default_face() -> Result<Self> {
+        Ok(Self::from_face(snapshot::load_default_font()?))
+    }
+}
+
+/// Everything a desktop window needs once game loading (or image decoding)
+/// has produced its content. Game launches carry the font selected with the
+/// game; display-only views load the default face when the window opens.
+#[cfg_attr(not(feature = "desktop-window"), allow(dead_code))]
+struct WindowLaunch {
+    title: String,
+    image: Option<DecodedImage>,
+    text: Option<String>,
+    bgm: Option<Vec<u8>>,
+    runtime: Option<RuntimeEngine>,
+    hidpi_text: bool,
+    fonts: Option<WindowFonts>,
+}
+
 #[cfg(not(feature = "desktop-window"))]
-fn run_window(
-    _: &str,
-    _: Option<DecodedImage>,
-    _: Option<String>,
-    _: Option<Vec<u8>>,
-    _: Option<RuntimeEngine>,
-    _: bool,
-) -> Result<()> {
+fn run_window(_: WindowLaunch) -> Result<()> {
     Err(EthornellError::Other(
         "desktop frontend disabled; use HostRuntime".into(),
     ))
@@ -250,6 +284,8 @@ fn configured_game_id(manager: &ResourceManager) -> (String, &'static str) {
 #[derive(Clone, Copy)]
 struct NativeRuntimeProfile {
     known_getchar_layout: Option<GetcharLayout>,
+    archive_enumeration_success_status: Option<i32>,
+    extended_icon_item_draw_disable: Option<bool>,
     abi: ethornell_vm::NativeAbiProfile,
     se_channels: usize,
     modern_gradient_blur: bool,
@@ -263,6 +299,8 @@ impl Default for NativeRuntimeProfile {
     fn default() -> Self {
         Self {
             known_getchar_layout: None,
+            archive_enumeration_success_status: None,
+            extended_icon_item_draw_disable: None,
             abi: ethornell_vm::NativeAbiProfile::Tayutama,
             se_channels: 64,
             modern_gradient_blur: false,
@@ -337,22 +375,37 @@ fn resolve_native_profile(
     script: &str,
     bootstrap: &[u8],
 ) -> Result<NativeProfileResolution> {
+    use script_api_profile::DispatchEvidence;
+
     let resource_profile = resource_native_profile(manager, bootstrap);
     let mut resolution = NativeProfileResolution {
         profile: resource_profile.unwrap_or_default(),
         pending_api_profile: None,
         missing_layout: None,
     };
-    let unavailable = match native_profile::apply(manager, &mut resolution.profile)? {
-        native_profile::ProfileInspection::Confirmed => return Ok(resolution),
-        native_profile::ProfileInspection::Unavailable(error) => error,
-    };
+    let (dispatch, legacy, unavailable) =
+        match native_profile::apply(manager, &mut resolution.profile)? {
+            native_profile::ProfileInspection::Confirmed => return Ok(resolution),
+            native_profile::ProfileInspection::LegacyDispatch(legacy) => (
+                DispatchEvidence::Unfused,
+                Some(legacy),
+                Some(EthornellError::UnsupportedFormat(
+                    "unrecognized BP native call ABI".into(),
+                )),
+            ),
+            native_profile::ProfileInspection::Unavailable(error) => {
+                (DispatchEvidence::Unknown, None, error)
+            }
+        };
     if resource_profile.is_some() {
+        if let Some(legacy) = legacy {
+            legacy.apply(&mut resolution.profile);
+        }
         return Ok(resolution);
     }
-    let fallback = match script_api_profile::configured(manager, script, bootstrap)? {
+    let fallback = match script_api_profile::configured(manager, script, bootstrap, dispatch)? {
         Some(selected) => Some((selected, None)),
-        None => match script_api_profile::detect(manager, script, bootstrap) {
+        None => match script_api_profile::detect(manager, script, bootstrap, dispatch) {
             Ok(selected) => selected,
             Err(error) => {
                 tracing::warn!(%error, "could not analyze BP modules for API set selection");
@@ -361,8 +414,15 @@ fn resolve_native_profile(
         },
     };
     if let Some((mut selected, pending)) = fallback {
+        selected.archive_enumeration_success_status =
+            resolution.profile.archive_enumeration_success_status;
+        selected.extended_icon_item_draw_disable =
+            resolution.profile.extended_icon_item_draw_disable;
         selected.known_getchar_layout = resolution.profile.known_getchar_layout;
         selected.display_modes = resolution.profile.display_modes;
+        if let Some(legacy) = legacy {
+            legacy.apply(&mut selected);
+        }
         resolution.profile = selected;
         resolution.pending_api_profile = pending;
         return Ok(resolution);
@@ -453,11 +513,14 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
                 ..NativeRuntimeProfile::default()
             },
         )),
-        // lovepical: original pointer resolver uses code/data tags 1/2 <<28;
-        // native startup still allocates 8 MiB code / 4 MiB data, 128 SE slots.
+        // Lovepical 1.680 uses code/data tags 1/2 <<28, allocates 8 MiB
+        // code / 4 MiB data and 128 SE slots, returns zero on Sys81:39 success,
+        // and disables DCIPIconEx child drawing for item+0xC0 bit 0x40.
         (14320, 0xce17f41f47bd9ebd) => Some((
             13200, 0xe03d3384de352602,
             NativeRuntimeProfile {
+                archive_enumeration_success_status: Some(0),
+                extended_icon_item_draw_disable: Some(true),
                 se_channels: 128,
                 abi: ethornell_vm::NativeAbiProfile::Modern,
                 modern_gradient_blur: true,
@@ -544,6 +607,67 @@ pub fn show_error(title: &str, text: &str) {
 }
 
 pub fn run(config: AppConfig) -> Result<()> {
+    let prepared = prepare_game(&config)?;
+    if prepared.headless {
+        run_headless_prepared(prepared)
+    } else {
+        run_window(prepared_window_launch(&config, prepared))
+    }
+}
+
+/// The saved HiDPI text preference, or the bundled launcher default.
+#[cfg(all(target_os = "macos", feature = "desktop-window"))]
+pub fn default_hidpi_text() -> Result<bool> {
+    macos_launcher::default_hidpi_text()
+}
+
+/// The macOS app launcher: winit owns the event loop and application object
+/// before the folder dialog runs, and the game is loaded only after a folder
+/// has been chosen.
+#[cfg(all(target_os = "macos", feature = "desktop-window"))]
+pub fn run_macos_launcher(
+    text_encoding: Option<TextEncoding>,
+    hidpi_text: Option<bool>,
+) -> Result<()> {
+    window::run_window_with_startup(move || {
+        let editable = hidpi_text.is_none();
+        let initial_hidpi_text = match hidpi_text {
+            Some(value) => value,
+            None => default_hidpi_text()?,
+        };
+        let Some((game, selected_hidpi_text)) =
+            macos_launcher::choose_game_folder(initial_hidpi_text, editable)
+        else {
+            return Ok(None);
+        };
+        let config = AppConfig {
+            text_encoding,
+            hidpi_text: selected_hidpi_text,
+            game_root: GameRoot::new(game)?,
+            trace: false,
+            fail_on_stub: false,
+            force_text_test: false,
+            headless: false,
+            script: None,
+        };
+        let prepared = prepare_game(&config)?;
+        if prepared.headless {
+            run_headless_prepared(prepared)?;
+            return Ok(None);
+        }
+        Ok(Some(prepared_window_launch(&config, prepared)))
+    })
+}
+
+struct PreparedGame {
+    headless: bool,
+    runtime: Option<RuntimeEngine>,
+    text: Option<String>,
+    bgm: Option<Vec<u8>>,
+    fonts: WindowFonts,
+}
+
+fn prepare_game(config: &AppConfig) -> Result<PreparedGame> {
     let headless = config.headless || std::env::var_os("ETHORNELL_GUI_HEADLESS").is_some();
     // A full recursive magic probe opens every loose file in the game tree and
     // is diagnostic work, not runtime initialization. Keep it behind --trace;
@@ -570,8 +694,8 @@ pub fn run(config: AppConfig) -> Result<()> {
     );
 
     let font = snapshot::load_game_font(config.game_root.path(), encoding.use_cjk_font())?;
-    let _font_session = snapshot::enter_font_session(&font);
-    let bgm = load_runtime_bgm(&manager);
+    let fonts = WindowFonts::from_face(font);
+    let bgm = load_runtime_bgm(&manager).ok();
     let native_root = game_root_path(&manager);
     tracing::info!(
         root = %native_root.display(),
@@ -603,50 +727,59 @@ pub fn run(config: AppConfig) -> Result<()> {
         !headless,
         encoding,
     )?);
-    let image: Option<DecodedImage> = None;
-    if config.trace
-        && let Some(image) = image.as_ref()
-    {
-        tracing::info!(
-            width = image.width,
-            height = image.height,
-            "runtime reached resource image decode stage"
-        );
-    }
     let text = config
         .force_text_test
         .then(|| "こんにちは\nHello Ethornell".to_string());
-    if headless {
-        snapshot::with_font_fallback(&font, &ethornell_render::FontFallback::system(&font), || {
-            run_headless("ethornell-rs runtime", image, text, bgm.ok(), runtime)
-        })
-    } else {
-        let mut runtime = runtime;
-        if let Some(runtime) = runtime.as_mut() {
-            runtime.use_host_clock();
-        }
-        run_window(
-            "ethornell-rs runtime",
-            image,
-            text,
-            bgm.ok(),
-            runtime,
-            config.hidpi_text,
-        )
+    Ok(PreparedGame {
+        headless,
+        runtime,
+        text,
+        bgm,
+        fonts,
+    })
+}
+
+fn run_headless_prepared(prepared: PreparedGame) -> Result<()> {
+    let PreparedGame {
+        runtime,
+        text,
+        bgm,
+        fonts,
+        ..
+    } = prepared;
+    snapshot::with_font_fallback(&fonts.face, &fonts.fallback, || {
+        run_headless("ethornell-rs runtime", None, text, bgm, runtime)
+    })
+}
+
+fn prepared_window_launch(config: &AppConfig, prepared: PreparedGame) -> WindowLaunch {
+    let mut runtime = prepared.runtime;
+    if let Some(runtime) = runtime.as_mut() {
+        runtime.use_host_clock();
+    }
+    WindowLaunch {
+        title: "ethornell-rs runtime".to_owned(),
+        image: None,
+        text: prepared.text,
+        bgm: prepared.bgm,
+        runtime,
+        hidpi_text: config.hidpi_text,
+        fonts: Some(prepared.fonts),
     }
 }
 
 pub fn view_image_file(path: &Path) -> Result<()> {
     let bytes = std::fs::read(path)?;
     let image = decode_image(&bytes)?;
-    run_window(
-        &format!("ethornell-rs: {}", path.display()),
-        Some(image),
-        None,
-        None,
-        None,
-        false,
-    )
+    run_window(WindowLaunch {
+        title: format!("ethornell-rs: {}", path.display()),
+        image: Some(image),
+        text: None,
+        bgm: None,
+        runtime: None,
+        hidpi_text: false,
+        fonts: None,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1631,6 +1764,9 @@ struct RuntimeTraceApi {
     frame_yield_requested: bool,
     native_dialog_presentation: bool,
     modern_gradient_blur: bool,
+    /// Verified DCIPIconEx item+0xC0 bit 0x40 disables child-Sprite drawing.
+    /// None uses the default (draw enabled); compact DCIPIcon never consults it.
+    extended_icon_item_draw_disable: Option<bool>,
     native_additive_coverage: bool,
     pending_transition_destination: Option<i32>,
     portable_window_identity: u64,
@@ -2060,6 +2196,7 @@ impl RuntimeTraceApi {
             frame_yield_requested: false,
             native_dialog_presentation: false,
             modern_gradient_blur: false,
+            extended_icon_item_draw_disable: None,
             native_additive_coverage: false,
             pending_transition_destination: None,
             portable_window_identity: 0,
@@ -3849,6 +3986,7 @@ impl RuntimeTraceApi {
                 opacity: initial_opacity,
                 z: placement.z,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -5981,6 +6119,7 @@ impl RuntimeTraceApi {
         // window layouts, and after 16 such switches GraphCreateWindowObject
         // returned 0.
         self.clear_bitmap_text(surface);
+        self.clear_window_message_text_node(surface);
         // So does its caret (child sprite 0).
         if self.message_caret.is_some_and(|caret| caret.window == surface) {
             self.message_caret = None;
@@ -7204,6 +7343,7 @@ impl RuntimeTraceApi {
                     .get(&target)
                     .copied()
                     .unwrap_or(true),
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -7766,7 +7906,7 @@ impl RuntimeTraceApi {
     fn scenario_overlay_active(&self) -> bool {
         self.graph_layers
             .get(&SCENARIO_OVERLAY_LAYER_ID)
-            .is_some_and(|layer| layer.enabled && layer.opacity > 0.001)
+            .is_some_and(|layer| layer.enabled && layer.draw_enabled && layer.opacity > 0.001)
     }
 
     fn clear_scenario_sprites(&mut self) {
@@ -8387,6 +8527,17 @@ impl RuntimeTraceApi {
                 .unwrap_or_default(),
             SurfaceControlOwner::Surface(_) => BTreeMap::new(),
         };
+        let interpret_extended_icon_flag = self
+            .extended_icon_item_draw_disable
+            .unwrap_or(false)
+            && matches!(
+                owner,
+                SurfaceControlOwner::InputObject(object)
+                    if self
+                        .graph_input_objects
+                        .get(&object)
+                        .is_some_and(|input| input.extended)
+            );
         let controls = descriptor
             .regions
             .iter()
@@ -8441,6 +8592,9 @@ impl RuntimeTraceApi {
                     height,
                     src_x: source.x,
                     src_y: source.y,
+                    // Verified DCIPIconEx item flag 0x40 clears the child
+                    // Sprite's draw gate (see NativeVersion's 1.680 evidence).
+                    // The hit Virtual and alpha/opacity stay independent.
                     opacity: 1.0,
                     z,
                     enabled: item_states
@@ -8448,6 +8602,7 @@ impl RuntimeTraceApi {
                         .copied()
                         .unwrap_or(1)
                         != 0,
+                    draw_enabled: !(interpret_extended_icon_flag && region.flags & 0x40 != 0),
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
@@ -9005,6 +9160,7 @@ impl RuntimeTraceApi {
                 // to CDspObj enabled/draw-enabled state, not the compatibility
                 // graph-node table used by generic transition nodes.
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -9150,6 +9306,7 @@ impl RuntimeTraceApi {
                 opacity: 1.0,
                 z,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -9957,7 +10114,10 @@ impl RuntimeTraceApi {
     }
 
     fn should_draw_graph_layer(&self, layer_id: i32, layer: &RuntimeGraphLayer) -> bool {
-        if !layer.enabled || !self.object_enabled_for_layer(layer.owner_object) {
+        if !layer.draw_enabled
+            || !layer.enabled
+            || !self.object_enabled_for_layer(layer.owner_object)
+        {
             return false;
         }
         if let Some(object) = layer.owner_object {
@@ -10012,9 +10172,6 @@ impl RuntimeTraceApi {
             return false;
         }
         let key = layer.key.as_str();
-        if self.title_ui_departed && is_title_layer(key) {
-            return false;
-        }
         // Only the portable fallback controls are governed by the synthetic
         // message-control state machine.  Native DCIPIcon child Sprites can use
         // the same SGMsgWnd000xxx resources, and key-name matching must never
@@ -10118,7 +10275,7 @@ impl RuntimeTraceApi {
         let native_title_layers = self
             .graph_layers
             .values()
-            .filter(|layer| layer.enabled && layer.opacity > 0.001)
+            .filter(|layer| layer.enabled && layer.draw_enabled && layer.opacity > 0.001)
             .map(|layer| layer.key.as_str())
             .collect::<BTreeSet<_>>();
         let title_surface_z = self
@@ -10726,6 +10883,7 @@ impl RuntimeEngine {
         );
         vm.set_native_abi_profile(profile.abi);
         vm.set_modern_pointer_tags(profile.modern_pointer_tags);
+        vm.set_archive_enumeration_success_status(profile.archive_enumeration_success_status);
         encoding.configure_vm(&mut vm);
         vm.start(&program);
         Ok(Self {
@@ -10735,8 +10893,14 @@ impl RuntimeEngine {
                 api.configure_for_dialect(program.dialect);
                 api.configure_native_sound_channels(profile.se_channels);
                 api.bp_profile=profile.abi;
+                if profile.abi == ethornell_vm::NativeAbiProfile::WaveMaster {
+                    // BGI 1.00 build 265.5 creates an 800x600 client at 413B48.
+                    (api.screen_width, api.screen_height) = (800, 600);
+                    api.apply_windowed_client_size();
+                }
                 api.getchar_layout = profile.getchar_layout();
                 api.modern_gradient_blur = profile.modern_gradient_blur;
+                api.extended_icon_item_draw_disable = profile.extended_icon_item_draw_disable;
                 if let Some(sizes)=profile.display_modes {api.display_mode_sizes=sizes.map(Some);api.display_mode_limit=16;}
                 api.native_dialog_presentation = native_dialog_presentation;
                 api
@@ -10754,25 +10918,10 @@ impl RuntimeEngine {
         })
     }
 
-    /// Sys80:6B status 5: sub_48D480 leaves its main loop and initializes the
-    /// engine again from the selected bootstrap. A fresh engine over the new
-    /// root replaces this one; on failure the old (halted) engine stays.
+    /// Rebuild the engine from the selected bootstrap. On failure the old
+    /// (halted) engine stays.
     fn take_restart(&mut self) -> Option<Self> {
-        let (root, archive, file) = match self.api.native_system.bootstrap_request.take() {
-            Some(request) => request,
-            // A host cannot launch processes, so a Sys80:E1 restart of the
-            // game's own exe (BGI 1.678 after the language choice) starts
-            // ipl._bp again in process once the old interpreter has ended.
-            None if file_policy::restricted()
-                && self.vm.halted
-                && self.api.native_system.restart.is_some() =>
-            {
-                let (_, command_line, _) = self.api.native_system.restart.take()?;
-                tracing::info!(command_line, "Sys80:E1 restart runs ipl._bp in process");
-                (None, "system.arc".into(), "ipl._bp".into())
-            }
-            None => return None,
-        };
+        let (root, archive, file) = self.api.native_system.bootstrap_request.take()?;
         let native_root = match root {
             Some(root) => {
                 let path =
@@ -10788,16 +10937,20 @@ impl RuntimeEngine {
         // The same root keeps the session's manager (a host's launcher
         // overlay and language view included).
         let manager = if native_root == self.api.native_root {
-            self.api.manager.clone()
+            Ok(self.api.manager.clone())
         } else {
-            match self.encoding.open_game(&native_root)
+            file_policy::active()
+                .map_or_else(
+                    || self.encoding.open_game(&native_root),
+                    |policy| policy.open_manager_with_encoding(self.encoding.system()),
+                )
                 .and_then(|manager| manager.for_native_bootstrap(self.api.manager.archive_language()))
-            {
-                Ok(manager) => manager,
-                Err(err) => {
-                    tracing::warn!(%err, root = %native_root.display(), "bootstrap root unusable");
-                    return None;
-                }
+        };
+        let manager = match manager {
+            Ok(manager) => manager,
+            Err(err) => {
+                tracing::warn!(%err, root = %native_root.display(), "bootstrap root unusable");
+                return None;
             }
         };
         let bytes = match manager.read_decoded_from_archive(&archive, &file) {
@@ -10820,20 +10973,22 @@ impl RuntimeEngine {
         if self.api.host_realtime_clock {
             engine.use_host_clock();
         }
-        // Frontends cache textures by key and revision across the swap.
+        // The platform surface and its cached textures outlive the VM.
+        engine.api.window_surface_width = self.api.window_surface_width;
+        engine.api.window_surface_height = self.api.window_surface_height;
+        engine.api.desktop_display_size = self.api.desktop_display_size;
+        engine.api.display_adapter_description = std::mem::take(&mut self.api.display_adapter_description);
         engine.api.next_graph_image_revision = self.api.next_graph_image_revision;
+        #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+        {
+            engine.api.presentation_requested = true;
+        }
         if self.api.host.enabled {
-            // HostRuntime::create's session settings, and its pending events.
+            engine.api.configure_host_mode(self.api.host.input_trace);
             engine.api.host = std::mem::take(&mut self.api.host);
+            engine.api.host.discard_requests_for_previous_vm();
+            // HostRuntime::create's session settings (Mikage).
             engine.options = self.options.clone();
-            engine.api.debug_graph = self.api.debug_graph;
-            engine.api.trace_render_tree = self.api.trace_render_tree;
-            engine.api.auto_title_click = self.api.auto_title_click;
-            engine.api.auto_user_click = self.api.auto_user_click;
-            engine.api.title_compatibility_render_fallback =
-                self.api.title_compatibility_render_fallback;
-            engine.api.legacy_scenario_mode_input = self.api.legacy_scenario_mode_input;
-            engine.api.call_coverage_enabled = self.api.call_coverage_enabled;
         }
         tracing::info!(
             archive,
@@ -12011,6 +12166,42 @@ mod input_tests {
     }
 
     #[test]
+    fn title_sprite_rebuilt_after_departure_follows_native_visibility() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let key = "sysgrp.arc:SGTitle000100";
+        let bitmap = 2052;
+        api.store_graph_image(
+            key.to_string(),
+            DecodedImage {
+                width: 1,
+                height: 1,
+                rgba: vec![255; 4],
+            },
+        );
+        api.graph_resources
+            .insert(bitmap, RuntimeGraphResource::whole(key.to_string()));
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
+            panic!("sprite creation did not return a handle");
+        };
+        let configure = [sprite, 0, 0, bitmap, 1, 0, 100].map(Value::Int);
+        let visible =
+            |api: &super::RuntimeTraceApi| api.graph_draw_items().iter().any(|item| item.key == key);
+        call_graph(&mut api, 0x90, 0x56, &mut configure.to_vec()).unwrap();
+        call_graph(&mut api, 0x90, 0x54, &mut vec![Value::Int(sprite), Value::Int(1)]).unwrap();
+        assert!(visible(&api));
+
+        api.depart_title_ui_for_scenario("scrmain._bp");
+        assert!(!visible(&api));
+        call_graph(&mut api, 0x90, 0x56, &mut configure.to_vec()).unwrap();
+        assert!(visible(&api));
+
+        call_graph(&mut api, 0x90, 0x54, &mut vec![Value::Int(sprite), Value::Int(0)]).unwrap();
+        assert!(!visible(&api));
+    }
+
+    #[test]
     fn title_composite_remains_present_across_frames() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -12712,6 +12903,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -13032,6 +13224,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -15507,6 +15700,30 @@ mod input_tests {
     }
 
     #[test]
+    fn graph90_58_modern_leaves_mismatched_bitmap_transitions_unconfigured() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.bitmap_dimensions.insert(501, (1920, 1440));
+        api.bitmap_dimensions.insert(502, (1920, 1080));
+
+        let mut create = Vec::new();
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut create).unwrap() else {
+            panic!("expected sprite handle");
+        };
+        let args = [sprite, 0, 0, 501, 502, 256, 0, 2192, 1].map(Value::Int);
+        assert!(call_graph(&mut api, 0x90, 0x58, &mut args.to_vec()).is_err());
+
+        api.bp_profile = ethornell_vm::NativeAbiProfile::Modern;
+        assert_eq!(
+            call_graph(&mut api, 0x90, 0x58, &mut args.to_vec()).unwrap(),
+            Value::None
+        );
+        assert!(!api.graph_transition_nodes.contains_key(&sprite));
+        assert!(!api.graph_layers.contains_key(&sprite));
+    }
+
+    #[test]
     fn graph90_58_mode1_keeps_transition_value_separate_from_object_alpha() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -16168,6 +16385,7 @@ mod input_tests {
                     opacity: 1.0,
                     z,
                     enabled: true,
+                    draw_enabled: true,
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
@@ -16212,6 +16430,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16345,6 +16564,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16430,6 +16650,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16483,6 +16704,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16532,6 +16754,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16677,6 +16900,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 2176,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16732,6 +16956,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 2176,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -16782,6 +17007,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 2176,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -17145,6 +17371,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -17225,6 +17452,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 0,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -17606,6 +17834,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 1872,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -18835,6 +19064,114 @@ mod input_tests {
     }
 
     #[test]
+    fn graph92_8e_preserves_another_windows_message_after_drawing_the_name_area() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let main = message_window(&mut api);
+        let name_area = main + 1;
+        let balloon = main + 3;
+        for window in [name_area, balloon] {
+            api.graph_surfaces
+                .insert(window, RuntimeSurface::display(window, 520.0, 150.0));
+        }
+        let source = 128;
+        api.recreate_native_bitmap(source, 4, 2, 2);
+
+        let mut message = [balloon, 0, 0, 0, 0, 0].map(Value::Int).to_vec();
+        message[1] = Value::Str("Keep this balloon.".into());
+        call_graph(&mut api, 0x90, 0x90, &mut message).unwrap();
+        api.tick_text(10_000);
+        assert_eq!(shown_message(&api), "Keep this balloon.");
+
+        let mut copy = [name_area, 0, 0, source, 128, 0].map(Value::Int).to_vec();
+        call_graph(&mut api, 0x92, 0x89, &mut copy).unwrap();
+        assert_eq!(api.native_message_surface_target, Some(main));
+        call_graph(&mut api, 0x92, 0x8e, &mut vec![Value::Int(main)]).unwrap();
+        assert_eq!(shown_message(&api), "Keep this balloon.");
+        assert!(api.native_message_active);
+    }
+
+    #[test]
+    fn window_messages_keep_their_own_text_when_another_window_shows_a_message() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let windows = [
+            0xB000_0003_u32 as i32,
+            0xB000_0004_u32 as i32,
+            0xB000_0006_u32 as i32,
+        ];
+        for window in windows {
+            api.graph_surfaces
+                .insert(window, RuntimeSurface::display(window, 520.0, 150.0));
+            api.reset_window_text_cursor(window);
+        }
+
+        // Lovepical's sub-window scene accumulates three speech balloons.
+        // Starting the next balloon's message must leave the earlier
+        // windows' committed text alone.
+        let texts = ["First line.", "Second line.", "Third line."];
+        for (window, text) in windows.into_iter().zip(texts) {
+            api.start_native_message(text.into(), Some(window));
+            api.tick_text(10_000);
+        }
+        for (window, text) in windows.into_iter().zip(texts) {
+            assert!(
+                api.text_nodes
+                    .values()
+                    .any(|node| node.target_surface == Some(window) && node.text == text),
+                "window #{window} lost its message text"
+            );
+        }
+
+        // scrmsg clears the regular message window with an empty Graph92:90
+        // right after a balloon line. That control call must not steal the
+        // balloon's text either.
+        let main = 0xB000_0000_u32 as i32;
+        api.graph_surfaces
+            .insert(main, RuntimeSurface::display(main, 1128.0, 200.0));
+        api.reset_window_text_cursor(main);
+        api.start_native_message(String::new(), Some(main));
+        for (window, text) in windows.into_iter().zip(texts) {
+            assert!(
+                api.text_nodes
+                    .values()
+                    .any(|node| node.target_surface == Some(window) && node.text == text),
+                "empty message on the main window cleared #{window}"
+            );
+        }
+
+        // A reset applies to one target window only.
+        api.clear_window_text(windows[1]);
+        assert!(api
+            .text_nodes
+            .values()
+            .all(|node| node.target_surface != Some(windows[1])));
+        for (window, text) in [(windows[0], texts[0]), (windows[2], texts[2])] {
+            assert!(api
+                .text_nodes
+                .values()
+                .any(|node| node.target_surface == Some(window) && node.text == text));
+        }
+        call_graph(&mut api, 0x92, 0x8e, &mut vec![Value::Int(main)]).unwrap();
+        for (window, text) in [(windows[0], texts[0]), (windows[2], texts[2])] {
+            assert!(api
+                .text_nodes
+                .values()
+                .any(|node| node.target_surface == Some(window) && node.text == text));
+        }
+
+        // Releasing a window also releases its message text, so a reused
+        // slot cannot inherit the previous scene's balloon.
+        api.remove_graph_surface(windows[0]);
+        assert!(api
+            .text_nodes
+            .values()
+            .all(|node| node.target_surface != Some(windows[0])));
+    }
+
+    #[test]
     fn graph_icon_batch_rebuilds_window_backing_in_record_order() {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -18963,6 +19300,7 @@ mod input_tests {
                 opacity: 1.0,
                 z: 10,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -20641,6 +20979,272 @@ mod input_tests {
         assert!(api.graph_layers[&rebuilt_layer].enabled);
     }
 
+    fn icon_flag_test_api() -> (super::RuntimeTraceApi, i32, i32) {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let visible_bitmap = 1919;
+        let hidden_bitmap = 1920;
+        for (bitmap, key) in [
+            (visible_bitmap, "test:icon-normal"),
+            (hidden_bitmap, "test:icon-hit-map"),
+        ] {
+            api.store_graph_image(
+                key.to_string(),
+                DecodedImage {
+                    width: 40,
+                    height: 20,
+                    rgba: vec![255; 40 * 20 * 4],
+                },
+            );
+            api.graph_resources
+                .insert(bitmap, RuntimeGraphResource::whole(key.to_string()));
+        }
+        (api, visible_bitmap, hidden_bitmap)
+    }
+
+    fn test_icon_region(
+        index: i32,
+        x: i32,
+        normal_resource: i32,
+        flags: i32,
+    ) -> GraphInputRegion {
+        GraphInputRegion {
+            group: 0,
+            index,
+            ordinal: index,
+            enabled_depth: 1,
+            selected: false,
+            x,
+            y: 10,
+            width: 0,
+            height: 0,
+            normal_resource,
+            selected_resource: -1,
+            hover_resource: -1,
+            hover_selected_resource: -1,
+            mask_resource: -1,
+            current_selection_hit_excluded: false,
+            flags,
+        }
+    }
+
+    fn configure_test_icon_input(
+        api: &mut super::RuntimeTraceApi,
+        object: i32,
+        surface: i32,
+        extended: bool,
+        compact_uses_valid_region_origin: bool,
+        regions: Vec<GraphInputRegion>,
+    ) -> Vec<i32> {
+        api.graph_surfaces
+            .insert(surface, RuntimeSurface::display(surface, 400.0, 100.0));
+        api.graph_input_objects.insert(
+            object,
+            if extended {
+                super::graph_input::RuntimeGraphInputObject::new_extended(surface)
+            } else {
+                super::graph_input::RuntimeGraphInputObject::new(surface)
+            },
+        );
+        GraphApi::configure_graph_input_object(
+            api,
+            object,
+            GraphInputDescriptor {
+                groups: vec![Default::default()],
+                regions,
+                compact_uses_valid_region_origin,
+                ..GraphInputDescriptor::default()
+            },
+        );
+        let mut layers = api
+            .graph_layers
+            .iter()
+            .filter_map(|(id, layer)| {
+                api.surface_controls
+                    .contains_layer_for_owner(SurfaceControlOwner::InputObject(object), *id)
+                    .then_some((layer.hit_id, *id))
+            })
+            .collect::<Vec<_>>();
+        layers.sort_unstable();
+        layers.into_iter().map(|(_, id)| id).collect()
+    }
+
+    #[test]
+    fn extended_icon_item_flag_0x40_uses_independent_draw_gate() {
+        let (mut api, visible_bitmap, hidden_bitmap) = icon_flag_test_api();
+        api.extended_icon_item_draw_disable = Some(true);
+        let object = 95;
+        let layers = configure_test_icon_input(
+            &mut api,
+            object,
+            20_024,
+            true,
+            false,
+            vec![
+                test_icon_region(0, 10, visible_bitmap, 0),
+                test_icon_region(1, 100, hidden_bitmap, 0x40),
+            ],
+        );
+        let visible_layer = layers[0];
+        let hidden_layer = layers[1];
+        assert!(api.graph_layers[&visible_layer].enabled);
+        assert!(api.graph_layers[&visible_layer].draw_enabled);
+        assert_eq!(api.graph_layers[&visible_layer].opacity, 1.0);
+        assert!(api.should_draw_graph_layer(visible_layer, &api.graph_layers[&visible_layer]));
+        // The item record and its pointer Virtual survive; only the child
+        // Sprite's draw gate is disabled, like 46C760's recursive flag.
+        assert!(api.graph_layers[&hidden_layer].enabled);
+        assert!(!api.graph_layers[&hidden_layer].draw_enabled);
+        assert_eq!(api.graph_layers[&hidden_layer].opacity, 1.0);
+        assert!(!api.should_draw_graph_layer(hidden_layer, &api.graph_layers[&hidden_layer]));
+        assert!(
+            api.hit_test_graph_input_object(object, (120.0, 20.0))
+                .is_some()
+        );
+
+        let drawn = api.graph_output_draw_items();
+        assert!(
+            drawn
+                .iter()
+                .any(|draw| draw.key == "test:icon-normal")
+        );
+        assert!(
+            drawn
+                .iter()
+                .all(|draw| draw.key != "test:icon-hit-map"),
+            "the draw gate must keep the hit-map bitmap out of the framebuffer"
+        );
+
+        // Alpha is a separate property. Changing it must neither consume nor
+        // reveal the item whose native draw-enabled flag is clear.
+        api.apply_graph_layer_property(&[Value::Int(256), Value::Int(hidden_layer)]);
+        assert_eq!(api.graph_layers[&hidden_layer].opacity, 1.0);
+        assert!(
+            api.graph_output_draw_items()
+                .iter()
+                .all(|draw| draw.key != "test:icon-hit-map")
+        );
+
+        // CDspObj.enabled is another independent gate. Toggling item state
+        // must not rewrite the constructor's draw-disabled flag.
+        for state in [0, 1] {
+            assert_eq!(
+                GraphApi::set_graph_input_item_state(&mut api, object, 0, 1, state),
+                0
+            );
+            assert_eq!(api.graph_layers[&hidden_layer].enabled, state != 0);
+            assert!(!api.graph_layers[&hidden_layer].draw_enabled);
+            assert_eq!(api.graph_layers[&hidden_layer].opacity, 1.0);
+        }
+        assert!(
+            api.hit_test_graph_input_object(object, (120.0, 20.0))
+                .is_some()
+        );
+        assert!(
+            api.graph_output_draw_items()
+                .iter()
+                .all(|draw| draw.key != "test:icon-hit-map")
+        );
+    }
+
+    #[test]
+    fn hidden_extended_icon_does_not_draw_bitmap_text_after_hover() {
+        let (mut api, visible_bitmap, hidden_bitmap) = icon_flag_test_api();
+        api.extended_icon_item_draw_disable = Some(true);
+        for bitmap in [visible_bitmap, hidden_bitmap] {
+            api.bitmap_text_runs.insert(
+                bitmap,
+                vec![RuntimeTextNode {
+                    text: "Icon label".into(),
+                    enabled: true,
+                    owner_object: None,
+                    screen_attached: false,
+                    target_surface: None,
+                    x: 0.0,
+                    y: 0.0,
+                    size: 18.0,
+                    line_height: 24.0,
+                    formatted_layout: false,
+                    color: [1.0; 4],
+                    z: 0,
+                    ruby_spans: Vec::new(),
+                    style_spans: Vec::new(),
+                }],
+            );
+        }
+
+        let object = 95;
+        let mut hidden_region = test_icon_region(1, 100, hidden_bitmap, 0x40);
+        hidden_region.hover_resource = visible_bitmap;
+        let layers = configure_test_icon_input(
+            &mut api,
+            object,
+            20_024,
+            true,
+            false,
+            vec![test_icon_region(0, 10, visible_bitmap, 0), hidden_region],
+        );
+        let hidden_layer = layers[1];
+        assert!(api.should_draw_text_node(&api.text_nodes[&layers[0]]));
+        assert!(!api.text_nodes.contains_key(&hidden_layer));
+
+        api.graph_input_objects.get_mut(&object).unwrap().hovered = Some((0, 1));
+        api.refresh_graph_input_control_layers(object);
+        assert_eq!(api.graph_layers[&hidden_layer].key, "test:icon-normal");
+        assert!(!api.text_nodes.contains_key(&hidden_layer));
+        assert!(api.hit_test_graph_input_object(object, (120.0, 20.0)).is_some());
+    }
+
+    #[test]
+    fn extended_icon_item_flag_0x40_keeps_drawing_for_unaudited_engine() {
+        let (mut api, visible_bitmap, hidden_bitmap) = icon_flag_test_api();
+        assert_eq!(api.extended_icon_item_draw_disable, None);
+        let layers = configure_test_icon_input(
+            &mut api,
+            95,
+            20_024,
+            true,
+            false,
+            vec![
+                test_icon_region(0, 10, visible_bitmap, 0),
+                test_icon_region(1, 100, hidden_bitmap, 0x40),
+            ],
+        );
+        assert!(api.graph_layers[&layers[0]].draw_enabled);
+        assert!(api.graph_layers[&layers[1]].draw_enabled);
+        let drawn = api.graph_output_draw_items();
+        assert!(drawn.iter().any(|draw| draw.key == "test:icon-normal"));
+        assert!(
+            drawn.iter().any(|draw| draw.key == "test:icon-hit-map"),
+            "bit 0x40 must not hide an extended icon before its engine build is audited"
+        );
+    }
+
+    #[test]
+    fn compact_icon_key_descriptor_with_bit_0x40_keeps_drawing() {
+        let (mut api, _visible_bitmap, hit_map_bitmap) = icon_flag_test_api();
+        api.extended_icon_item_draw_disable = Some(true);
+        let layers = configure_test_icon_input(
+            &mut api,
+            96,
+            20_025,
+            false,
+            true,
+            vec![test_icon_region(0, 10, hit_map_bitmap, 96)],
+        );
+        let layer = &api.graph_layers[&layers[0]];
+        assert!(layer.enabled);
+        assert!(layer.draw_enabled);
+        assert_eq!(layer.opacity, 1.0);
+        assert!(
+            api.graph_output_draw_items()
+                .iter()
+                .any(|draw| draw.key == "test:icon-hit-map"),
+            "compact item+0x38 is a key descriptor; bit 0x40 is not draw-disable"
+        );
+    }
+
     #[test]
     fn processors_sharing_window_keep_independent_virtual_children() {
         let manager =
@@ -21705,6 +22309,7 @@ mod input_tests {
                     opacity: 1.0,
                     z: 100,
                     enabled: true,
+                    draw_enabled: true,
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
@@ -24005,7 +24610,6 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
                     }
                     return Ok(Some(self.host.request_retry(text(2), file)));
                 }
-                // Sys80:E1 runs natively: take_restart re-enters ipl._bp.
                 if (g == 0x80 && matches!(id, 0x3B | 0x3F | 0xF0..=0xFC))
                     || (g == 0x81 && matches!(id, 0x20 | 0x22..=0x26 | 0x38 | 0x3A | 0x3B))
                     || (g == 0xB0 && id == 0xF0)
@@ -25180,7 +25784,25 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         working_directory: &str,
         command_line: &str,
         error_message: Option<&str>,
-    ) {
+    ) -> ethornell_vm::VmResult<()> {
+        if let Some(executable) = self.primary_resource_root().and_then(|root| {
+            native_system::same_game_restart_executable(&root, working_directory, command_line)
+        }) && native_profile::is_runtime_executable(&self.native_root, &executable)
+        {
+            self.select_bootstrap(None, "system.arc", "ipl._bp");
+            tracing::info!(executable, "Restarting game in the portable runtime");
+            return Ok(());
+        }
+        if file_policy::restricted() {
+            tracing::debug!(
+                working_directory,
+                command_line,
+                "Rejected external process restart"
+            );
+            return Err(ethornell_vm::VmError::Runtime(
+                "external process restart unavailable in host mode".into(),
+            ));
+        }
         self.native_system.restart = Some((
             working_directory.to_owned(),
             command_line.to_owned(),
@@ -25192,6 +25814,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             error_message,
             "ScheduleRestart"
         );
+        Ok(())
     }
 
     fn shell_open(&mut self, target: &str) -> bool {
@@ -28356,32 +28979,31 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 // (unsigned) or the size is fatal.
                 let height = pop_int_value(stack).unwrap_or_default();
                 let width = pop_int_value(stack).unwrap_or_default();
+                let wave_master = self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster;
+                let window_slots = if wave_master { 8 } else { 16 };
                 if self
                     .graph_surfaces
                     .keys()
                     .filter(|handle| Self::is_window_surface_handle(**handle))
                     .count()
-                    >= 16
+                    >= window_slots
                 {
                     return Err(ethornell_vm::VmError::Runtime(
                         "これ以上、ウィンドウオブジェクトを生成することはできません".into(),
                     ));
                 }
-                let native_width = if (width as u32) < 32 {
-                    (width as u32).wrapping_mul(32)
+                let dimensions = if wave_master {
+                    // 40E4B0 -> 407860 takes both dimensions in 32-pixel tiles.
+                    ((1..=32).contains(&width) && (1..=24).contains(&height))
+                        .then(|| (width * 32, height * 32))
                 } else {
-                    width as u32
+                    let native_width = if (width as u32) < 32 { width * 32 } else { width };
+                    let native_height = if (height as u32) < 20 { height * 32 } else { height };
+                    ((1..=1920).contains(&native_width) && (1..=32768).contains(&native_height))
+                        .then_some((native_width, native_height))
                 };
-                let native_height = if (height as u32) < 20 {
-                    (height as u32).wrapping_mul(32)
-                } else {
-                    height as u32
-                };
-                let valid = native_width.wrapping_sub(1) <= 0x77F
-                    && native_height.wrapping_sub(1) <= 0x7FFF;
-                let handle = valid
-                    .then(|| self.alloc_window_surface(native_width as i32, native_height as i32))
-                    .flatten();
+                let handle = dimensions
+                    .and_then(|(width, height)| self.alloc_window_surface(width, height));
                 let Some(handle) = handle else {
                     return Err(ethornell_vm::VmError::Runtime(format!(
                         "無効なウィンドウ幅 [ {width} , {height} ] が指定されました"
@@ -30306,9 +30928,6 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 let target = pop_int_value(stack).unwrap_or_default();
                 self.graph92_require_window(target)?;
                 self.clear_window_text(target);
-                if self.native_message_surface_target == Some(target) {
-                    self.reset_native_message_text();
-                }
                 tracing::debug!(target, "GraphResetTextSurface");
             }
             (0x92, 0x8c) => {
@@ -32040,18 +32659,27 @@ pub fn view_resource_image(game_root: GameRoot, name: String) -> Result<()> {
     let manager = GameEncodings::read(game_root.path())?.open_game(game_root.path())?;
     let bytes = manager.read_decoded(&name)?;
     let image = decode_image(&bytes)?;
-    run_window(
-        &format!("ethornell-rs: {name}"),
-        Some(image),
-        Some(name),
-        None,
-        None,
-        false,
-    )
+    run_window(WindowLaunch {
+        title: format!("ethornell-rs: {name}"),
+        image: Some(image),
+        text: Some(name),
+        bgm: None,
+        runtime: None,
+        hidpi_text: false,
+        fonts: None,
+    })
 }
 
 pub fn run_text_test(text: String) -> Result<()> {
-    run_window("ethornell-rs text-test", None, Some(text), None, None, false)
+    run_window(WindowLaunch {
+        title: "ethornell-rs text-test".to_owned(),
+        image: None,
+        text: Some(text),
+        bgm: None,
+        runtime: None,
+        hidpi_text: false,
+        fonts: None,
+    })
 }
 
 fn load_runtime_image(manager: &ResourceManager) -> Result<DecodedImage> {
