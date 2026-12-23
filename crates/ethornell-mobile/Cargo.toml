@@ -10,7 +10,7 @@ build = "build.rs"
 # (platform/ios). See platform/android/include and platform/ios/include.
 [lib]
 name = "ethornell_mobile"
-crate-type = ["cdylib", "staticlib", "rlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 ethornell-app = { path = "../ethornell-app", default-features = false, features = ["host-driven"] }

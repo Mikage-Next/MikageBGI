@@ -28,6 +28,11 @@ a few small commits:
   Chinese patches often re-code the text into codes their own font draws.
 - No GitHub workflows: upstream's CI and releases don't run on this fork; Mikage builds the library in its own CI.
 - `ethornell_mikage_screen_size`: the game's own screen size, for the host's layout.
+- Linked with Mikage's other engines: the app links seven engines into one
+  library, so all use wgpu 30.0.2, the crates it links build as an `rlib`
+  only (for a library of its own: `cargo rustc --crate-type cdylib`),
+  and vendored crates other engines also carry have versions of their own
+  (`na_mpeg2_decoder` 0.1.2, `na_wmv_player` 0.2.2, `game-network` 0.1.2).
 - `ethornell_mikage_set_log_callback` (`crates/ethornell-mobile/src/mikage.rs`,
   `platform/ios/include/ethornell_mikage.h`): engine warnings, errors and panic
   messages go to the host's log.
