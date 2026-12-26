@@ -10,7 +10,7 @@ a few small commits:
   `license.workspace = true` in the crates.
 - Upstream's decompiled engine (`src/raw`, `src/handlers`, `src/tools`,
   `src/engine`, `src/include`) and two save files from a game
-  (`crates/ethornell-app/BGI.gdb`, `BGI0000.cad`) removed; nothing built used them.
+  (`crates/ethornell-vm/BGI.gdb`, `BGI0000.cad`) removed; nothing built used them.
 - The user root may sit directly inside the resource root (Mikage keeps saves
   in `<game>/savedata`). That directory is then invisible to resource reads,
   listings and the archive scan (`file_policy.rs`).
@@ -18,12 +18,12 @@ a few small commits:
   container) is opened by its full path (`file_policy.rs`).
 - Launcher executables: `ethornell_mikage_set_launcher` names a patch's exe in
   the game folder for the next session. The files a translation patch packed
-  into it with Enigma Virtual Box (`crates/ethornell-archive/src/evb.rs`, with
+  into it with Enigma Virtual Box (`crates/ethornell-vm/src/archive/evb.rs`, with
   an aPLib unpacker) win over every archive entry of the same name, as loose
   files in the game folder do on Windows. They are read from the exe on
   demand; nothing is extracted.
 - Fallback font: `ethornell_mikage_set_fallback_font` puts a second font behind
-  the config's font (`FallbackFont` in `crates/ethornell-render/src/font.rs`),
+  the config's font (`FallbackFont` in `crates/ethornell-vm/src/render/font.rs`),
   so a game's own font can draw the text and the host's font whatever it lacks.
   Chinese patches often re-code the text into codes their own font draws.
 - No GitHub workflows: upstream's CI and releases don't run on this fork; Mikage builds the library in its own CI.
@@ -33,7 +33,7 @@ a few small commits:
   only (for a library of its own: `cargo rustc --crate-type cdylib`),
   and vendored crates other engines also carry have versions of their own
   (`na_mpeg2_decoder` 0.1.2, `na_wmv_player` 0.2.2, `game-network` 0.1.2).
-- `ethornell_mikage_set_log_callback` (`crates/ethornell-mobile/src/mikage.rs`,
+- `ethornell_mikage_set_log_callback` (`crates/ethornell-vm/src/mobile/mikage.rs`,
   `platform/ios/include/ethornell_mikage.h`): engine warnings, errors and panic
   messages go to the host's log.
 
