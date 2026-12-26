@@ -135,6 +135,15 @@ impl Vm {
                     self.write_int(destination.wrapping_add(i as u32 * 4), 2, native as u32)?;
                 }
             }
+            0x47 if self.native_abi.variants.muldiv_store => {
+                // 1.492.1 truncates the product before signed division.
+                let divisor = self.pop_int()?;
+                let multiplier = self.pop_int()?;
+                let product = self.pop_int()?.wrapping_mul(multiplier);
+                let destination = self.pop_ptr()?;
+                let result = if divisor == 0 { -1 } else { product.wrapping_div(divisor) };
+                self.write_int(destination, 2, result as u32)?;
+            }
             0x46 | 0x47 => {
                 let progress = if ins.opcode.code() == 0x46 {
                     let total = self.pop_int()?;
@@ -238,7 +247,7 @@ impl Vm {
 mod tests {
     use super::*;
     use crate::{TraceApi, VmRunOptions, VmStopReason, FRAME_SEGMENT};
-    use ethornell_script::parse_bp_program;
+    use crate::script::parse_bp_program;
 
     fn exec(vm: &mut Vm, bytes: &[u8]) -> VmResult<Option<u32>> {
         let program = parse_bp_program(None, bytes);
@@ -283,6 +292,28 @@ mod tests {
         assert_eq!(vm.read_int(FRAME_SEGMENT | 12, 2).unwrap() as i32, -3);
         exec(&mut vm, &[0xe3, 1, 4, 0x80, 8, 0x80]).unwrap();
         assert_eq!(vm.stack, vec![Value::Int(-3), Value::Int(0)]);
+    }
+
+    #[test]
+    fn packed_frame_stores_consume_six_bytes_and_preserve_the_next_opcode() {
+        // Two consecutive stores in scrslct4._bp at 0xC9B and 0xCA4.
+        let bytes = [
+            0x0e, 0xe0, 1, 0x82, 0x80, 0x80, 0x80, 0x80, 4,
+            0x0e, 0xdc, 1, 0x82, 0x80, 0x80, 0x80, 0x80, 4, 0x17,
+        ];
+        let program = parse_bp_program(None, &bytes);
+        assert!(program.warnings.is_empty());
+        assert_eq!(program.instructions.len(), 3);
+        assert_eq!(program.instructions[2].offset, 18);
+        let mut vm = Vm::new();
+        vm.mem_ptr = 512;
+        for i in &program.instructions[..2] {
+            vm.execute_modern_bp(i).unwrap();
+        }
+        assert_eq!(vm.read_int(FRAME_SEGMENT | 32, 2).unwrap(), 8);
+        assert_eq!(vm.read_int(FRAME_SEGMENT | 36, 2).unwrap(), 8);
+        let truncated = parse_bp_program(None, &bytes[..8]);
+        assert!(!truncated.warnings.is_empty());
     }
 
     #[test]
@@ -357,6 +388,23 @@ mod tests {
         vm.stack = vec![Value::Ptr(96), Value::Ptr(64)];
         exec(&mut vm, &[0xec, 4]).unwrap();
         assert_eq!(vm.read_int(96, 2).unwrap(), 0x12345678);
+    }
+
+    #[test]
+    fn bp_47_build_492_stores_a_wrapped_signed_quotient_without_a_stack_result() {
+        let mut vm = Vm::new();
+        vm.native_abi.variants.muldiv_store = true;
+        for (a, b, c, expected) in [
+            (-7, 5, 2, -17),
+            (7, 3, 0, -1),
+            (i32::MIN, 1, -1, i32::MIN),
+            (0x4000_0001, 4, 2, 2),
+        ] {
+            vm.stack = vec![Value::Int(55), Value::Ptr(64), Value::Int(a), Value::Int(b), Value::Int(c)];
+            exec(&mut vm, &[0x47]).unwrap();
+            assert_eq!(vm.stack, [Value::Int(55)]);
+            assert_eq!(vm.read_int(64, 2).unwrap() as i32, expected);
+        }
     }
 
     #[test]

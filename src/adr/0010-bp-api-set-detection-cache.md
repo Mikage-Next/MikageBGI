@@ -31,6 +31,24 @@ For an audited wrapped build, the executable's version and a matching
 readable dispatch table can establish the layout when the handler code
 is unavailable.
 
+The analyzer parses each module separately for WaveMaster,
+legacy and fused BP as needed. Reject candidates that violate instruction
+boundaries, confirmed dispatch constraints or known stack effects. After
+checking every module, use historical table registrations to break ties
+only if at least one surviving candidate matches those registrations.
+A movie call alone cannot identify fused BP. Explicitly configured sets
+must pass the same structural checks. The early WaveMaster API set uses
+the ID `wave-master`. Version 1.63 build 396.2 uses `legacy-163` and shares
+the legacy parser. A confirmed extended BP table or a System81 call
+excludes this earlier build.
+
+For an extended legacy dispatch, Compatibility 1.69 or 1.71 can resolve a
+remaining tie only when all five classic handlers in ADR 0008 match and
+the Tayutama candidate still agrees with script structure and registrations.
+Keep individual verified handlers even when the other signatures differ.
+Compatibility alone cannot supply a missing handler or restore an eliminated
+candidate.
+
 Select an API set when exactly one candidate matches. Cache a new result
 after the VM reaches a successful startup milestone. When analysis is
 inconclusive, report the original layout error for an identified Ethornell
@@ -45,9 +63,18 @@ the bootstrap and archived BP modules with the same checks as automatic
 selection. A configured set must agree with confirmed executable dispatch
 capabilities. Report an incompatible script and offset as a configuration error.
 
+The [game registry](../../crates/ethornell-vm/src/runtime/known_game.rs) maps a
+release's names to one preset, including any verified per-instruction
+differences. Multiple releases can share a preset. Only the underlying API
+sets participate in candidate selection, so aliases cannot create ties.
+Automatic recognition matches the lengths and FNV-1a hashes of both decoded
+`system.arc:ipl._bp` and `sysprg.arc:title._bp`. Names are for configuration
+only. These fingerprints identify resources and grant no permissions.
+
 The generated file is named `api-profile-<fingerprint>.toml`. The fingerprint
 is a 16-digit lowercase hexadecimal FNV-1a digest. Its inputs are the
-analysis revision, any confirmed dispatch restriction, the bootstrap name
+analysis revision, confirmed dispatch restrictions including the compatibility
+hint and handler evidence for extended legacy dispatch, the bootstrap name
 and decoded bytes, and each analyzed BP module's archive-relative path,
 entry name, and decoded bytes in sorted order. Each input is length-prefixed.
 Update the analysis revision when the selection rules or relevant API set
@@ -82,4 +109,4 @@ skip the candidate analysis pass.
 
 The selected API set describes the behavior needed to run the observed
 scripts. New or ambiguous native contracts still require separate
-verification. See [the BP profile implementation](../../crates/ethornell-app/src/script_api_profile.rs).
+verification. See [the BP profile implementation](../../crates/ethornell-vm/src/runtime/script_api_profile.rs).

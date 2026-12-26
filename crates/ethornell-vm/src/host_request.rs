@@ -1,7 +1,6 @@
 //! Nonblocking host continuations. These are portable VM types, not C ABI
 //! layouts. The embedding host owns request IDs, UI dispatch and policy.
 use crate::{NativeOpcode, SysApi, Value, Vm, VmError, VmResult};
-use ethornell_script::calls::{known_call_arg_count, known_call_stack_output_count};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostRequest {
@@ -28,7 +27,7 @@ pub enum HostRequest {
 mod tests {
     use super::*;
     use crate::{GraphApi, NativeCallFrame, SoundApi, VmRunOptions, VmStopReason};
-    use ethornell_script::{BpInstruction, BpOpcode, BpProgram};
+    use crate::script::{BpInstruction, BpOpcode, BpProgram};
 
     #[derive(Default)]
     struct Host {
@@ -74,6 +73,31 @@ mod tests {
             module_size: 0,
             dialect: Default::default(),
             code: std::sync::Arc::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn formatted_and_early_messages_suspend_without_a_result() {
+        use crate::NativeAbiProfile::*;
+        for (profile, bytes) in [(Tayutama, &[0x76][..]), (Anipani, &[0x7f]), (WaveMaster, &[0x80, 0xff])] {
+            let mut vm = Vm::new();
+            vm.set_native_abi_profile(profile);
+            vm.start(&crate::script::parse_bp_program_profile(None, bytes, profile));
+            vm.stack.push(Value::Int(123));
+            if profile == WaveMaster {
+                vm.stack.push(Value::Str("Hello BP".into()));
+            } else {
+                vm.stack.push(Value::Str("Hello %s".into()));
+                vm.stack.push(Value::Str("BP".into()));
+            }
+            let mut host = Host::default();
+            let options = VmRunOptions::default();
+            assert_eq!(vm.run_loaded(&mut host, &options).stop_reason, VmStopReason::WaitingForHost);
+            assert_eq!(host.requests, [HostRequest::Message { text: "Hello BP".into() }]);
+            assert_eq!(vm.pc, 1);
+            vm.complete_host_request(1, HostResponse::default()).unwrap();
+            assert_eq!(vm.run_loaded(&mut host, &options).stop_reason, VmStopReason::Completed);
+            assert_eq!(vm.stack, [Value::Int(123)]);
         }
     }
 
@@ -154,21 +178,22 @@ mod tests {
         }}
         let mut old=Vm::new();
         assert_eq!(old.native_abi_profile(),crate::NativeAbiProfile::Tayutama);
-        assert!(ethornell_script::native_abi::lookup(0x81,0x21).is_none());
-        assert!(ethornell_script::native_abi::lookup(0x81,0xDA).is_none());
+        assert!(crate::script::native_abi::lookup(0x81,0x21).is_none());
+        assert!(crate::script::native_abi::lookup(0x81,0xDA).is_none());
         old.stack=vec![Value::Ptr(0x3100),Value::Str("old".into())];
-        assert_eq!(old.try_builtin_sys_with_api(&mut DeclineHost(false),0x81,0x21).unwrap(),None);
-        assert_eq!(old.stack.len(),2);
+        assert_eq!(old.try_builtin_sys_with_api(&mut DeclineHost(false),0x81,0x21).unwrap(),Some(Value::None));
+        assert!(old.stack.is_empty());
+        assert_eq!(old.read_c_string_bytes(0x3100).unwrap(), b"old");
     }
     #[test]
     fn sentence_fallback_zero_branches_to_raw_cp932_copy_in_one_program() {
         // DA leaves zero; jc(eq-zero) must execute the fallback21 and must
         // not fall through ret. Both actual source and destination are Ptrs.
         let raw=[0x81,0xDA,0x00,8,0x15,1,0x17,0,0x02,0,0x31,0,0,0x02,0,0x30,0,0,0x81,0x21,0x17];
-        let mut p=ethornell_script::parse_bp_program(Some("original-profile-fallback".into()),&raw);
+        let mut p=crate::script::parse_bp_program(Some("original-profile-fallback".into()),&raw);
         // Parser's conservative headerless code-end probe stops at the first
         // ret; explicitly model both valid branch targets for this unit BP.
-        let suffix=ethornell_script::parse_bp_program(None,&raw[8..]);
+        let suffix=crate::script::parse_bp_program(None,&raw[8..]);
         std::sync::Arc::make_mut(&mut p.instructions).extend(suffix.instructions.iter().cloned().map(|mut i|{i.offset+=8;i}));
         p.labels=std::sync::Arc::new(p.instructions.iter().enumerate().map(|(n,i)|(i.offset as u32,n)).collect());
         let mut root=Vm::new();root.set_native_abi_profile(crate::NativeAbiProfile::Amachoco);

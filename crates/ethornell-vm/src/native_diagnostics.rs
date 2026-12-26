@@ -12,15 +12,15 @@ pub(crate) struct NativeDiagnostics {
     allocation_sequence: u64,
 }
 
-fn registered(profile: NativeAbiProfile, group: u16) -> bool {
+fn registered(abi: crate::NativeAbi, group: u16) -> bool {
     matches!(
         group,
         0x80 | 0x81 | 0x90 | 0x91 | 0x92 | 0xa0 | 0xb0 | 0xc0 | 0xd0
-    ) || profile == NativeAbiProfile::ModernFused && group == 0x7f
+    ) || abi.has_7f_selector() && group == 0x7f
 }
 impl NativeDiagnostics {
-    pub(crate) fn count(&mut self, profile: NativeAbiProfile, group: u8, id: u16) {
-        if id < 256 && registered(profile, group as u16) {
+    pub(crate) fn count(&mut self, abi: crate::NativeAbi, group: u8, id: u16) {
+        if id < 256 && registered(abi, group as u16) {
             let count = self.counts.entry((group as u16) << 8 | id).or_default();
             *count = count.wrapping_add(1);
         }
@@ -145,27 +145,21 @@ impl Vm {
         api: &mut A,
         id: u8,
     ) -> VmResult<bool> {
-        let modern = self.native_abi_profile == NativeAbiProfile::ModernFused;
-        if !modern && self.native_abi_profile != NativeAbiProfile::Anipani {
-            return Ok(false);
-        }
-        let clear = if modern { 0x90 } else { 0x96 };
-        let export = if modern { 0x91 } else { 0x90 };
-        let flags = if modern { 0x93 } else { 0x92 };
-        let report = if modern { 0x92 } else { 0x94 };
-        if modern && id == 0x3f {
+        let modern = self.native_abi.debug == NativeAbiProfile::ModernFused;
+        // 90 and 92 changed meaning. Unique selectors work in either layout.
+        if id == 0x3f {
             let descriptor = self.pop_ptr()?;
             let output = self.pop_ptr()?;
             let result = self.export_native_input_descriptor(output, descriptor)?;
             self.push_value(Value::Int(result));
-        } else if id == clear {
+        } else if id == 0x96 || (modern && id == 0x90) {
             self.system81_shared
                 .lock()
                 .expect("system81 state poisoned")
                 .diagnostics
                 .counts
                 .clear();
-        } else if id == export {
+        } else if id == 0x91 || (!modern && id == 0x90) {
             let output = self.pop_ptr()?;
             let counts = self
                 .system81_shared
@@ -181,10 +175,10 @@ impl Vm {
                 }
             }
             self.push_value(Value::Int(counts.len() as i32));
-        } else if id == flags {
+        } else if id == 0x93 || (!modern && id == 0x92) {
             let flags = self.pop_int()? as u32;
             let key = self.pop_int()? as u32;
-            let status = if !registered(self.native_abi_profile, (key >> 8) as u16) {
+            let status = if !registered(self.native_abi, (key >> 8) as u16) {
                 3
             } else {
                 self.system81_shared
@@ -203,7 +197,7 @@ impl Vm {
                 .expect("system81 state poisoned")
                 .diagnostics
                 .allocation_logging = enabled;
-        } else if id == report || id == 0xc2 {
+        } else if matches!(id, 0x94 | 0xc2) || (modern && id == 0x92) {
             let root = self.pop_int()?;
             let path = self.pop_string_lossy()?;
             if !matches!(root, 0 | 1) {
@@ -215,7 +209,7 @@ impl Vm {
                     .system81_shared
                     .lock()
                     .expect("system81 state poisoned");
-                if id == report {
+                if id != 0xc2 {
                     state
                         .diagnostics
                         .visible_counts()

@@ -1,21 +1,21 @@
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use ethornell_archive::{
+use ethornell_vm::archive::{
     ArchiveFormat, MagicKind, ResourceManager, archive_paths, detect_archive_format_from_bytes,
     detect_file_magic, detect_magic, extract_archive_with_options, extract_game_archives,
     read_archive_index, read_entry_raw, scan_game_root, walk_files,
 };
-use ethornell_core::{GameRoot, init_tracing};
-use ethornell_image::{decode_cbg_to_png, decode_image, probe_image, write_rgba_png};
-use ethornell_script::{
+use ethornell_vm::core::{GameRoot, init_tracing};
+use ethornell_vm::image::{decode_cbg_to_png, decode_image, probe_image, write_rgba_png};
+use ethornell_vm::script::{
     BpInstruction,
     bcs::{BcsCommand, BcsValue, parse_bcs},
     calls::{
-        CallKey, CallSite, DISPATCH_GROUPS, infer_program_call_arg_counts, instruction_call_key,
-        registered_call_summary, scan_program_calls, summarize_call_sites,
+        CallKey, CallSite, DISPATCH_GROUPS, infer_program_call_arg_counts_with_abi, instruction_call_key,
+        scan_program_calls, summarize_call_sites,
         summarize_inferred_arg_counts,
     },
-    decompile::{DecompileOptions, decompile_bcs, decompile_bp},
+    decompile::{DecompileOptions, decompile_bcs, decompile_bp_with_abi},
     detect_script_format, disassemble_bp, disassemble_file, parse_bp_program,
 };
 use serde::Serialize;
@@ -32,9 +32,9 @@ struct Cli {
     /// the program), a folder dialog asks for one; a folder dropped on the
     /// program arrives here.
     game: Option<PathBuf>,
-    /// BCS text encoding: sjis, gbk, or utf8. Overrides config.toml and ETHORNELL_TEXT_ENCODING.
+    /// BCS text encoding: sjis, gbk, big5, or utf8. Overrides config.toml and ETHORNELL_TEXT_ENCODING.
     #[arg(long, global = true)]
-    text_encoding: Option<ethornell_app::TextEncoding>,
+    text_encoding: Option<ethornell_vm::runtime::TextEncoding>,
     /// Rasterize game text at high resolution. Overrides the macOS launcher setting.
     #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     hidpi_text: Option<bool>,
@@ -263,8 +263,8 @@ struct FileInfo {
     size: u64,
     magic: MagicKind,
     archive_format: ArchiveFormat,
-    script_format: ethornell_script::ScriptFormat,
-    image: ethornell_image::ImageInfo,
+    script_format: ethornell_vm::script::ScriptFormat,
+    image: ethornell_vm::image::ImageInfo,
 }
 
 #[derive(Debug, Default)]
@@ -321,13 +321,13 @@ impl MagicStats {
 /// there may be no terminal to print them.
 fn play(
     game: Option<PathBuf>,
-    text_encoding: Option<ethornell_app::TextEncoding>,
+    text_encoding: Option<ethornell_vm::runtime::TextEncoding>,
     hidpi_text: Option<bool>,
 ) -> anyhow::Result<()> {
     let result = (|| {
         #[cfg(target_os = "macos")]
         if game.is_none() {
-            return ethornell_app::run_macos_launcher(text_encoding, hidpi_text)
+            return ethornell_vm::runtime::run_macos_launcher(text_encoding, hidpi_text)
                 .map_err(anyhow::Error::from);
         }
         let default_hidpi_text = resolve_hidpi_text(hidpi_text)?;
@@ -336,12 +336,12 @@ fn play(
         #[cfg(not(target_os = "macos"))]
         let selected = match game {
             Some(game) => Some((game, default_hidpi_text)),
-            None => ethornell_app::choose_game_folder().map(|game| (game, default_hidpi_text)),
+            None => ethornell_vm::runtime::choose_game_folder().map(|game| (game, default_hidpi_text)),
         };
         let Some((game, hidpi_text)) = selected else {
             return Ok(());
         };
-        ethornell_app::run(ethornell_app::AppConfig {
+        ethornell_vm::runtime::run(ethornell_vm::runtime::AppConfig {
             text_encoding,
             hidpi_text,
             game_root: GameRoot::new(game)?,
@@ -354,7 +354,7 @@ fn play(
         .map_err(anyhow::Error::from)
     })();
     if let Err(error) = &result {
-        ethornell_app::show_error("Ethornell", &format!("{error:#}"));
+        ethornell_vm::runtime::show_error("Ethornell", &format!("{error:#}"));
     }
     result
 }
@@ -365,7 +365,7 @@ fn resolve_hidpi_text(override_value: Option<bool>) -> anyhow::Result<bool> {
     }
     #[cfg(target_os = "macos")]
     {
-        return Ok(ethornell_app::default_hidpi_text()?);
+        return Ok(ethornell_vm::runtime::default_hidpi_text()?);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -462,7 +462,7 @@ fn main() -> anyhow::Result<()> {
             script,
         } => {
             let game_root = GameRoot::new(game)?;
-            ethornell_app::run(ethornell_app::AppConfig {
+            ethornell_vm::runtime::run(ethornell_vm::runtime::AppConfig {
                 text_encoding: cli.text_encoding,
                 hidpi_text: resolve_hidpi_text(cli.hidpi_text)?,
                 game_root,
@@ -931,7 +931,7 @@ fn run_bcs_catalog(game: PathBuf, json: bool) -> anyhow::Result<()> {
         .into_iter()
         .map(|(opcode, (count, scripts))| BcsOpcodeSummary {
             opcode: format!("0x{opcode:03X}"),
-            name: ethornell_script::bcs::command_name(opcode),
+            name: ethornell_vm::script::bcs::command_name(opcode),
             count,
             scripts: scripts.into_iter().collect(),
         })
@@ -961,7 +961,7 @@ fn run_bcs_catalog(game: PathBuf, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn print_script_summary(label: &str, bytes: &[u8], program: &ethornell_script::BpProgram) {
+fn print_script_summary(label: &str, bytes: &[u8], program: &ethornell_vm::script::BpProgram) {
     let mut calls: BTreeMap<String, usize> = BTreeMap::new();
     for inst in program.instructions.iter() {
         if let Some(name) = inst.known_call {
@@ -985,7 +985,7 @@ fn print_script_summary(label: &str, bytes: &[u8], program: &ethornell_script::B
 fn print_bcs_summary(
     label: &str,
     bytes: &[u8],
-    program: &ethornell_script::bcs::BcsProgram,
+    program: &ethornell_vm::script::bcs::BcsProgram,
     limit: Option<usize>,
 ) {
     let mut opcodes: BTreeMap<String, usize> = BTreeMap::new();
@@ -1067,12 +1067,12 @@ fn run_audio_scan(
             let manager = ResourceManager::open_game(game)?;
             for entry in manager.list().into_iter().take(limit.unwrap_or(usize::MAX)) {
                 let raw = manager.read_by_entry_raw(&entry)?;
-                let audio = ethornell_audio::probe_audio(&raw);
+                let audio = ethornell_vm::audio::probe_audio(&raw);
                 if matches!(
                     audio.kind,
-                    ethornell_audio::AudioKind::BurikoWaveBoxOgg
-                        | ethornell_audio::AudioKind::BurikoWaveBoxWaveMaster
-                        | ethornell_audio::AudioKind::BurikoWaveBoxUnknown
+                    ethornell_vm::audio::AudioKind::BurikoWaveBoxOgg
+                        | ethornell_vm::audio::AudioKind::BurikoWaveBoxWaveMaster
+                        | ethornell_vm::audio::AudioKind::BurikoWaveBoxUnknown
                 ) && bw_samples.len() < 20
                 {
                     bw_samples.push(format!(
@@ -1111,8 +1111,8 @@ fn run_audio_info(game: PathBuf, name: &str) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(&game)?;
     let raw = manager.read_raw(name)?;
     let decoded = manager.read_decoded(name).unwrap_or_else(|_| raw.clone());
-    let raw_info = ethornell_audio::probe_audio(&raw);
-    let decoded_info = ethornell_audio::probe_audio(&decoded);
+    let raw_info = ethornell_vm::audio::probe_audio(&raw);
+    let decoded_info = ethornell_vm::audio::probe_audio(&decoded);
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1121,7 +1121,7 @@ fn run_audio_info(game: PathBuf, name: &str) -> anyhow::Result<()> {
             "decoded_len": decoded.len(),
             "raw": raw_info,
             "decoded": decoded_info,
-            "decoded_ogg_payload_len": ethornell_audio::unwrap_buriko_wave_ogg(&decoded).map(|p| p.len()),
+            "decoded_ogg_payload_len": ethornell_vm::audio::unwrap_buriko_wave_ogg(&decoded).map(|p| p.len()),
         }))?
     );
     Ok(())
@@ -1131,7 +1131,7 @@ fn run_play_audio(game: PathBuf, name: &str) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(&game)?;
     let data = manager.read_decoded(name)?;
     let kind = detect_magic(&data);
-    if let Some(payload) = ethornell_audio::unwrap_buriko_wave_ogg(&data) {
+    if let Some(payload) = ethornell_vm::audio::unwrap_buriko_wave_ogg(&data) {
         println!(
             "unwrapped BurikoWaveBox Ogg payload: {} bytes",
             payload.len()
@@ -1160,15 +1160,15 @@ fn run_vm_trace(
     } else {
         manager.read_decoded(script)?
     };
-    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_bp_execution()?;
-    let program = ethornell_script::parse_bp_program_with_layout(
+    let (abi, layout) = ethornell_vm::runtime::game_bp_profile(&manager)?.for_native_execution()?;
+    let program = ethornell_vm::script::parse_bp_program_with_abi(
         Some(script.to_string()),
         &bytes,
         abi,
         layout,
     );
     let mut vm = ethornell_vm::Vm::new();
-    vm.set_native_abi_profile(abi);
+    vm.set_native_abi(abi);
     let mut api = VmTraceApi {
         manager,
         abi,
@@ -1203,17 +1203,17 @@ fn run_vm_trace(
 }
 
 struct VmTraceApi {
-    abi: ethornell_vm::NativeAbiProfile,
-    layout: ethornell_script::native_abi::GetcharLayout,
+    abi: ethornell_vm::script::native_abi::NativeAbi,
+    layout: ethornell_vm::script::native_abi::GetcharLayout,
     manager: ResourceManager,
     fallback: ethornell_vm::TraceApi,
 }
 
 impl ethornell_vm::SysApi for VmTraceApi {
-    fn load_program(&mut self, archive: &str, file: &str) -> Option<ethornell_script::BpProgram> {
+    fn load_program(&mut self, archive: &str, file: &str) -> Option<ethornell_vm::script::BpProgram> {
         let entry = find_vm_resource(&self.manager, archive, file)?;
         let bytes = self.manager.read_by_entry_decoded(&entry).ok()?;
-        Some(ethornell_script::parse_bp_program_with_layout(
+        Some(ethornell_vm::script::parse_bp_program_with_abi(
             Some(format!("{archive}:{file}")),
             &bytes,
             self.abi,
@@ -1287,7 +1287,7 @@ fn find_vm_resource(
     manager: &ResourceManager,
     archive: &str,
     file: &str,
-) -> Option<ethornell_archive::ResourceEntry> {
+) -> Option<ethornell_vm::archive::ResourceEntry> {
     let archive = archive.trim();
     if archive.is_empty() || archive == "0" {
         manager.find(file)
@@ -1302,7 +1302,7 @@ fn find_vm_wildcard_archive_resource(
     manager: &ResourceManager,
     archive: &str,
     file: &str,
-) -> Option<ethornell_archive::ResourceEntry> {
+) -> Option<ethornell_vm::archive::ResourceEntry> {
     if !archive.contains("xxx") {
         return None;
     }
@@ -1336,16 +1336,16 @@ fn find_vm_file(manager: &ResourceManager, archive: &str, file: &str) -> Option<
 }
 
 fn run_text_test(text: &str) -> anyhow::Result<()> {
-    ethornell_app::run_text_test(text.to_string()).map_err(Into::into)
+    ethornell_vm::runtime::run_text_test(text.to_string()).map_err(Into::into)
 }
 
 fn run_view_image(file: &Path) -> anyhow::Result<()> {
-    ethornell_app::view_image_file(file).map_err(Into::into)
+    ethornell_vm::runtime::view_image_file(file).map_err(Into::into)
 }
 
 fn run_view_resource_image(game: PathBuf, name: &str) -> anyhow::Result<()> {
     let game_root = GameRoot::new(game)?;
-    ethornell_app::view_resource_image(game_root, name.to_string()).map_err(Into::into)
+    ethornell_vm::runtime::view_resource_image(game_root, name.to_string()).map_err(Into::into)
 }
 
 fn detect_entry_magic(name: &str, data: &[u8]) -> MagicKind {
@@ -1398,12 +1398,12 @@ fn run_decompile(
     }
     let (abi, layout) = manager
         .as_ref()
-        .map(ethornell_app::game_bp_profile)
+        .map(ethornell_vm::runtime::game_bp_profile)
         .transpose()?
-        .map(ethornell_app::NativeProfileResolution::for_bp_inspection)
+        .map(ethornell_vm::runtime::NativeProfileResolution::for_native_inspection)
         .unwrap_or_default();
-    let program = ethornell_script::parse_bp_program_with_layout(Some(label), &bytes, abi, layout);
-    let text = decompile_bp(&program, &DecompileOptions { limit, show_stack });
+    let program = ethornell_vm::script::parse_bp_program_with_abi(Some(label), &bytes, abi, layout);
+    let text = decompile_bp_with_abi(&program, &DecompileOptions { limit, show_stack }, abi);
     println!("{text}");
     Ok(())
 }
@@ -1417,7 +1417,7 @@ fn run_call_catalog(
     limit_scripts: Option<usize>,
 ) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(&game)?;
-    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_bp_inspection();
+    let (abi, layout) = ethornell_vm::runtime::game_bp_profile(&manager)?.for_native_inspection();
     let mut sites = Vec::<CallSite>::new();
     let mut inferred_arg_counts = Vec::new();
     let mut script_count = 0usize;
@@ -1437,9 +1437,9 @@ fn run_call_catalog(
         }
         let label = format!("{}:{}", entry.archive_path.display(), entry.entry_name);
         let program =
-            ethornell_script::parse_bp_program_with_layout(Some(label), &bytes, abi, layout);
+            ethornell_vm::script::parse_bp_program_with_abi(Some(label), &bytes, abi, layout);
         sites.extend(scan_program_calls(&program));
-        inferred_arg_counts.extend(infer_program_call_arg_counts(&program));
+        inferred_arg_counts.extend(infer_program_call_arg_counts_with_abi(&program, abi));
         script_count += 1;
     }
 
@@ -1458,22 +1458,19 @@ fn run_call_catalog(
         if parse_bcs(&bytes).is_some() {
             continue;
         }
-        let program = ethornell_script::parse_bp_program_with_layout(
+        let program = ethornell_vm::script::parse_bp_program_with_abi(
             Some(path.display().to_string()),
             &bytes,
             abi,
             layout,
         );
         sites.extend(scan_program_calls(&program));
-        inferred_arg_counts.extend(infer_program_call_arg_counts(&program));
+        inferred_arg_counts.extend(infer_program_call_arg_counts_with_abi(&program, abi));
         script_count += 1;
     }
 
     let mut summary = summarize_call_sites(sites);
     let inferred_by_key = summarize_inferred_arg_counts(inferred_arg_counts);
-    for item in &mut summary {
-        item.inferred_arg_counts = inferred_by_key.get(&item.key).cloned().unwrap_or_default();
-    }
     if all_registered {
         let existing = summary.iter().map(|item| item.key).collect::<BTreeSet<_>>();
         for group in DISPATCH_GROUPS {
@@ -1485,11 +1482,25 @@ fn run_call_catalog(
                 if existing.contains(&key) {
                     continue;
                 }
-                if let Some(item) = registered_call_summary(key) {
+                if let Some(item) = ethornell_vm::script::calls::registered_call_summary_for(key, abi) {
                     summary.push(item);
                 }
             }
         }
+    }
+    for item in &mut summary {
+        let CallKey { group, id } = item.key;
+        if let Some(name) = abi.call_name_override(group, id) {
+            item.name = Some(name);
+            item.known = true;
+            item.generic = false;
+        }
+        let contract = abi.lookup(group, id);
+        item.registered = contract.is_some();
+        if let Some(contract) = contract {
+            item.arg_count = Some(contract.argc);
+        }
+        item.inferred_arg_counts = inferred_by_key.get(&item.key).cloned().unwrap_or_default();
     }
     summary.sort_by(|left, right| {
         right
@@ -1564,7 +1575,7 @@ fn run_call_sites(
     decompiled: bool,
 ) -> anyhow::Result<()> {
     let manager = ResourceManager::open_game(game)?;
-    let (abi, layout) = ethornell_app::game_bp_profile(&manager)?.for_bp_inspection();
+    let (abi, layout) = ethornell_vm::runtime::game_bp_profile(&manager)?.for_native_inspection();
     let mut programs = Vec::new();
     if let Some(script) = script {
         let bytes = if let Some(archive) = archive {
@@ -1579,7 +1590,7 @@ fn run_call_sites(
         }
         programs.push((
             script.to_string(),
-            ethornell_script::parse_bp_program_with_layout(
+            ethornell_vm::script::parse_bp_program_with_abi(
                 Some(script.to_string()),
                 &bytes,
                 abi,
@@ -1611,13 +1622,13 @@ fn run_call_sites(
             let label = format!("{}:{}", entry.archive_path.display(), entry.entry_name);
             programs.push((
                 label.clone(),
-                ethornell_script::parse_bp_program_with_layout(Some(label), &bytes, abi, layout),
+                ethornell_vm::script::parse_bp_program_with_abi(Some(label), &bytes, abi, layout),
             ));
         }
     }
     let mut shown = 0usize;
     'programs: for (script, program) in programs {
-        let decompiled_lines = decompiled.then(|| decompiled_lines_by_offset(&program));
+        let decompiled_lines = decompiled.then(|| decompiled_lines_by_offset(&program, abi));
         for (index, instruction) in program.instructions.iter().enumerate() {
             let Some(key) = instruction_call_key(instruction) else {
                 continue;
@@ -1634,10 +1645,12 @@ fn run_call_sites(
             println!(
                 "== {script} call #{shown} group=0x{group:02X} id=0x{id:02X} offset=0x{:08X} argc={} name={}",
                 instruction.offset,
-                key.arg_count()
+                abi.lookup(group, id)
+                    .map(|contract| contract.argc)
+                    .or_else(|| key.arg_count())
                     .map(|count| count.to_string())
                     .unwrap_or_else(|| "?".to_string()),
-                key.name().unwrap_or("<unknown>")
+                abi.call_name_override(group, id).or_else(|| key.name()).unwrap_or("<unknown>")
             );
             for (row, inst) in program.instructions[start..end].iter().enumerate() {
                 let absolute = start + row;
@@ -1658,13 +1671,17 @@ fn run_call_sites(
     Ok(())
 }
 
-fn decompiled_lines_by_offset(program: &ethornell_script::BpProgram) -> BTreeMap<u64, String> {
-    decompile_bp(
+fn decompiled_lines_by_offset(
+    program: &ethornell_vm::script::BpProgram,
+    abi: ethornell_vm::script::native_abi::NativeAbi,
+) -> BTreeMap<u64, String> {
+    decompile_bp_with_abi(
         program,
         &DecompileOptions {
             limit: None,
             show_stack: true,
         },
+        abi,
     )
     .lines()
     .filter_map(|line| {
@@ -1741,7 +1758,7 @@ fn run_disasm(
                     .iter()
                     .find(|entry| entry.name == name)
                     .context("script entry missing from archive index")?;
-                let bytes = ethornell_archive::extract_entry(Path::new(&archive), entry)?;
+                let bytes = ethornell_vm::archive::extract_entry(Path::new(&archive), entry)?;
                 if let Some(bcs) = parse_bcs(&bytes) {
                     print_bcs_disasm(&bcs.commands, json, limit)?;
                 } else {
@@ -1830,7 +1847,7 @@ fn print_disasm(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
-    use ethornell_app::TextEncoding;
+    use ethornell_vm::runtime::TextEncoding;
 
     #[test]
     fn encoding_option_works_for_direct_launch_and_run() {

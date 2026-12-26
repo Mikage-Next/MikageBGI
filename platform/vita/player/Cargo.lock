@@ -804,24 +804,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
-name = "ethornell-app"
+name = "ethornell-console"
+version = "0.1.0"
+dependencies = [
+ "ethornell-vm",
+ "libc",
+]
+
+[[package]]
+name = "ethornell-vm"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "bytemuck",
+ "byteorder",
+ "core-foundation",
+ "cpal",
  "encoding_rs",
- "ethornell-archive",
- "ethornell-audio",
- "ethornell-core",
- "ethornell-image",
- "ethornell-render",
- "ethornell-script",
- "ethornell-vm",
  "getrandom 0.3.4",
  "image",
+ "kira",
  "libc",
  "na_mpeg2_decoder",
+ "objc2-core-graphics",
+ "objc2-quartz-core",
  "pelite",
  "pollster",
+ "raw-window-handle",
  "rff-core",
  "rff-format",
  "rff-format-mp4",
@@ -830,103 +839,17 @@ dependencies = [
  "rust_h264",
  "rusty_av1d",
  "rusty_vp9",
+ "serde",
  "serde_json",
+ "symphonia",
+ "thiserror 1.0.69",
  "toml_edit",
  "tracing",
- "vitasdk-sys",
- "wgpu",
-]
-
-[[package]]
-name = "ethornell-archive"
-version = "0.1.0"
-dependencies = [
- "byteorder",
- "encoding_rs",
- "ethornell-core",
- "serde",
-]
-
-[[package]]
-name = "ethornell-audio"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "ethornell-core",
- "kira",
- "serde",
- "symphonia",
- "tracing",
-]
-
-[[package]]
-name = "ethornell-console"
-version = "0.1.0"
-dependencies = [
- "ethornell-app",
- "ethornell-archive",
- "ethornell-audio",
- "ethornell-render",
- "libc",
-]
-
-[[package]]
-name = "ethornell-core"
-version = "0.1.0"
-dependencies = [
- "thiserror 1.0.69",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "ethornell-image"
-version = "0.1.0"
-dependencies = [
- "byteorder",
- "ethornell-core",
- "image",
- "serde",
-]
-
-[[package]]
-name = "ethornell-render"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "bytemuck",
- "core-foundation",
- "ethornell-core",
- "ethornell-image",
- "objc2-core-graphics",
- "objc2-quartz-core",
- "raw-window-handle",
- "tracing",
  "ttf-parser",
+ "vitasdk-sys",
  "web-sys",
  "wgpu",
-]
-
-[[package]]
-name = "ethornell-script"
-version = "0.1.0"
-dependencies = [
- "byteorder",
- "encoding_rs",
- "ethornell-core",
- "serde",
-]
-
-[[package]]
-name = "ethornell-vm"
-version = "0.1.0"
-dependencies = [
- "encoding_rs",
- "ethornell-archive",
- "ethornell-core",
- "ethornell-image",
- "ethornell-script",
- "thiserror 1.0.69",
- "tracing",
 ]
 
 [[package]]

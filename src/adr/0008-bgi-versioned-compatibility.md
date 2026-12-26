@@ -6,125 +6,57 @@
 
 ## Context
 
-BGI declares both an engine version and, in later executables, a
-`Compatibility` version. These are BGI's own identifiers. `Modern`,
-`ModernFused` and the other Rust profile names are internal implementation
-labels, not versions declared by BGI.
-
-Equal compatibility declarations do not establish identical native call
-contracts. The inspected original engines 1.653.3, 1.686.4 and 1.687 all
-declare `Compatibility 1.72`. Their `90:9A` handlers consume three operands,
-but 1.653.3 pushes no result while the two inspected x64 builds push a
-status. No verified public BURIKO specification establishes complete native
-ABI equivalence for equal `Compatibility` values. This observation does not
-establish that BGI violates its own compatibility promise; the promise's
-precise scope is not known.
-
-Older engines also vary in their declarations and dispatch layouts. Version
-and compatibility fields can be separated by a newline or a hyphen. Some
-early engines have no compatibility declaration. Early 1.69 dispatchers can
-lack group `81`, so requiring a later dispatch shape rejects valid old games.
+BGI builds with the same `Compatibility` value can have different BP stack
+effects. For example, builds 1.653.3 and 1.686.4 both declare 1.72 and pop
+three operands for `90:9A`. Only the latter pushes a status. Choosing the
+wrong contract shifts the stack for subsequent instructions.
 
 ## Decision
 
-Use BGI's declared compatibility version as the compatibility-family baseline.
-Refine that baseline using the actual engine version, build and architecture,
-then confirm the relevant behavior against the original engine. Future support
-must be organized by these engine identities rather than individual games.
+Read the runtime executable as data. Keep the engine version, build,
+architecture and optional `Compatibility` declaration distinct. Preserve
+missing fields as unknown and report contradictory declarations. When a
+launcher embeds a runtime, verify the runtime's identity and dispatch layout.
 
-1. Read the runtime's version resources as bounded data. Keep `FileVersion`,
-   the fixed file-version components and `Compatibility` distinct. Do not use
-   `ProductVersion` as a substitute for the engine version. Preserve build
-   components and accept the observed legacy text formats. Do not interpret
-   dotted versions as floating-point numbers or assume SemVer guarantees.
-2. Identify the actual runtime, including a validated embedded runtime when
-   the outer executable is only a launcher. Missing compatibility metadata
-   stays unknown; an engine version of `1.69` must not become an invented
-   `Compatibility 1.69` declaration.
-3. Select a versioned behavior family using compatibility, engine version/build
-   and architecture together. Shared behavior belongs in common code; confirmed
-   changes belong in explicit version-family overrides. Do not infer a
-   transition point or a supported version interval from one sample.
-4. Confirm opcode availability, pointer representation and the relevant native
-   handlers independently. A matching version string, instruction subset or
-   imported DLL alone does not prove an entire ABI. File names, directory
-   names, game titles, language and replacement media do not select a profile.
-5. For each changed native contract, confirm operand consumption, immediate
-   outputs, value interpretation, procedure/wait behavior and error paths.
-   Distinguish BP stack effects from the host function's calling convention.
-   Identical selectors may share an implementation only where their contracts
-   agree. Correct a mistaken common contract centrally instead of adding a
-   game-specific exception.
-6. Report conflicting declarations or unsupported layouts explicitly. Do not
-   silently select the nearest version or broaden an ABI because one game
-   reaches its title. Existing resource-based recognition may remain a legacy
-   fallback for already supported formats when executable metadata is absent;
-   it is not a substitute for version-based onboarding of new engines.
+Use compatibility to narrow the candidates. Confirm the pointer layout,
+BP instruction format and native dispatch groups independently. Resolve
+individual handlers from the executable first. Use shared implementations
+for matching contracts and use resource-based selection only when executable
+evidence is incomplete. Check operands, results, value
+interpretation, suspension and error paths against the original engine.
+For equivalent calls that differ only in capacity, follow
+[ADR 0012](0012-shared-api-capacities.md).
 
-Keep the selected identity and observed capabilities available in diagnostics.
-Keep detailed native findings beside the relevant code. This ADR defines the
-selection policy, not a per-game allowlist or a claim that every operation in
-a compatibility family has been implemented.
+The original BGI 1.29 build 337.2 identifies itself with a runtime banner.
+Its BP table has the legacy frame pointer tag and a Graph91 dispatcher,
+while System81 and Graph92 are absent. Its `90:48` consumes the background
+draw and active flags that later builds accept at `90:4C`. Its `80:FC`
+returns the launch mode without consuming any operands. Its `90:20` and
+`90:21` share a control initializer that enables drawing on the target
+before the first tick. The executable supplies this evidence without a
+compatibility declaration.
 
-BP `getchar` (0x6C) returns three values through engine 1.653.x. Starting
-with 1.654 it pushes the decoded character's byte length before those values.
-Both generations can declare Compatibility 1.72. The runtime and BP tools
-use the executable's engine version when available and fall back to known
-resource or ABI evidence when it is unavailable.
-[OpenBGI handler](https://github.com/Cytlan/openbgi/blob/main/src/vm/ops_base.c#L624-L638),
-[engine version table](https://github.com/Cytlan/openbgi/blob/main/docs/dev/versions.md#L27-L36).
+The classic x86 signatures used by [ADR 0010](0010-bp-api-set-detection-cache.md)
+are independent. A partial match establishes only the matching handlers.
 
-### Missing compatibility declarations
+| Instruction | Observed behavior |
+|---|---|
+| BP `69` | Compare strings byte by byte. |
+| BP `6C` | Return three values. |
+| `80:EE` | Pop zero operands and push one result. |
+| `80:EF` | Pop one operand and push one result. |
+| `90:9A` | Pop three operands and push no result. |
 
-An absent `Compatibility` field is not an error by itself. Preserve it as
-unknown and use the actual engine version/build, architecture and recognized
-dispatch layout. For example, the early 1.69 reference has a usable engine
-version without declaring a compatibility level. Do not reject it solely for
-that omission or assign a later compatibility level to make it pass.
-
-If no runtime layout can be confirmed, the engine can use established
-resource fingerprints or analyze BP scripts against known API sets. See
-[ADR 0010](0010-bp-api-set-detection-cache.md) for the ordering, cache, and
-error behavior. Script-based selection identifies a supported API set for
-the observed scripts and does not establish a new native engine version.
-
-Keep an available original runtime executable alongside the game resources
-for static identification. Reading its metadata does not load or execute its
-native code.
-
-Malformed declarations, contradictory version information and known
-unsupported layouts remain errors. An unreadable dispatch layout is eligible
-for the script analysis described in ADR 0010.
-
-## Implementation and confirmation
-
-[Native profile detection](../../crates/ethornell-app/src/native_profile.rs)
-reads and checks the declarations, inspects embedded executables and verifies
-dispatch layouts. The current compact-family recognition explicitly covers
-the inspected 1.685.3, 1.686.4 and 1.687 builds; that does not certify all
-later builds declaring 1.72. Existing structural matchers and legacy resource
-fallback remain implementation boundaries to refine under this policy.
-
-[Native ABI contracts](../../crates/ethornell-script/src/native_abi.rs)
-keep common contracts and profile overrides separate. For example, `80:41`
-consumes no operands and pushes one result in all four inspected reference
-engines; its former one-operand entry was our common-table error. `90:9A`
-requires the version-family distinction described above.
-
-When changing selection rules, check declaration parsing and conflicts,
-caller-stack preservation, and representative older and newer families.
-Keep compilation, contract assertions and scoped game execution evidence
-separate. A successful startup or screenshot does not establish full-game,
-full-ABI or cross-platform compatibility. Documentation-only changes do not
-require rerunning game replays.
+When the executable layout is unavailable, follow ADR 0010 for resource
+fingerprints, configured API sets and script analysis. Game names are
+configuration aliases. Keep confirmed executable evidence during fallback.
 
 ## Consequences
 
-New games using an already confirmed engine family reuse its behavior without
-another title-specific patch. A new build in the same compatibility family
-still requires confirmation of its changed behavior before enabling new
-contracts. Older families retain their own layouts and return conventions.
+The runtime and BP inspection tools must use the same resolved contracts,
+including for nested modules. Keep build-specific evidence and regression
+tests alongside the handlers. A successful launch verifies only the paths
+exercised by that game.
 
-This extends ADR 0005's reference value model to version-family selection and
-updates the selection policy of ADR 0006. The native limits and behavior
-findings in those records remain valid within their stated reference scope.
+This decision extends the value model in ADR 0005 and the profile selection
+policy in ADR 0006.

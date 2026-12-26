@@ -10,7 +10,7 @@ impl Vm {
     fn native_bitmap_source_range(&self,source:u32,size:i32)->VmResult<std::ops::Range<usize>> {
         let prefix=self.resolve_range(source,16)?;
         let compressed=self.memory[prefix.clone()].starts_with(b"DSC FORMAT 1.00")
-            || ethornell_image::is_cbg_header(&self.memory[prefix.clone()]);
+            || crate::image::is_cbg_header(&self.memory[prefix.clone()]);
         if !compressed && size>0 {return self.resolve_range(source,size as usize)}
         let available=if let Some(buffer)=self.native_buffer(source) {Some(buffer.size as usize)}
             else if let Some((base,offset))=self.target_heap.translate(source) {
@@ -31,6 +31,28 @@ impl Vm {
         }
         self.resolve_range(source,low)
     }
+    pub(super) fn upload_map_grid<A: GraphApi>(
+        &self,
+        api: &mut A,
+        object: i32,
+        width: u32,
+        height: u32,
+        pointer: u32,
+    ) -> VmResult<()> {
+        let bytes = width.checked_mul(height)
+            .and_then(|count| count.checked_mul(2))
+            .filter(|&bytes| bytes != 0)
+            .ok_or_else(|| VmError::Runtime("invalid map dimensions".into()))?;
+        let range = self.resolve_range(pointer, bytes as usize)?;
+        let tiles: Vec<_> = self.memory[range].chunks_exact(2)
+            .map(|cell| u16::from_le_bytes([cell[0], cell[1]]))
+            .collect();
+        if !api.upload_map_tile_data(object, width, height, &tiles) {
+            return Err(VmError::Runtime("invalid map or tile dimensions".into()));
+        }
+        Ok(())
+    }
+
     pub(super) fn try_version_graph<A: SysApi + GraphApi>(
         &mut self,
         api: &mut A,
@@ -38,31 +60,159 @@ impl Vm {
         id: u16,
         trace_events: bool,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi_profile == NativeAbiProfile::WaveMaster {
-            // These WaveMaster calls have equivalents under later selectors.
-            let equivalent = match (code, id) {
+        let profile = self.native_abi.for_group(code);
+        let variants = self.native_abi.variants;
+        let equivalent = if variants.bitmap_text_1a && (code, id) == (0x90, 0x1a) {
+            Some((0x92, 0x1c))
+        } else if variants.scale_bitmap_1c && (code, id) == (0x90, 0x1c) {
+            Some((0x91, 0x1c))
+        } else if variants.dual_sprite_56 && (code, id) == (0x90, 0x56) {
+            Some((0x90, 0x58))
+        } else if variants.invert_gray_bitmap_1e && (code, id) == (0x90, 0x1e) {
+            Some((0x92, 0x19))
+        } else if variants.background_control_48 && (code, id) == (0x90, 0x48) {
+            Some((0x90, 0x4c))
+        } else if variants.sprite_bitmap_55 && (code, id) == (0x90, 0x55) {
+            Some((0x90, 0x56))
+        } else if variants.window_font_87 && (code, id) == (0x90, 0x87) {
+            Some((0x91, 0x88))
+        } else if variants.window_spacing_8a && (code, id) == (0x90, 0x8a) {
+            Some((0x91, 0x89))
+        } else if variants.window_clear_8c && (code, id) == (0x90, 0x8c) {
+            Some((0x92, 0x8e))
+        } else if variants.window_bitmap_8d && (code, id) == (0x90, 0x8d) {
+            Some((0x92, 0x8d))
+        } else if variants.secondary_offset_92 && (code, id) == (0x92, 0x37) {
+            Some((0x91, 0x36))
+        } else if (variants.early_text_layout || variants.four_arg_text_layout)
+            && (code, id) == (0x91, 0x98)
+        {
+            Some((0x91, 0x98))
+        } else if variants.early_sprite_scale && code == 0x90 && matches!(id, 0x5a | 0x5b) {
+            Some((0x90, 0x59))
+        } else if profile == NativeAbiProfile::Legacy163 {
+            // Build 396.2 stores the window background at +A8 and the
+            // message bitmap at +C8. The two 8D handlers target different layers.
+            match (code, id) {
+                // The ten-operand ripple handler moved to 5B after 398.3.
+                (0x90, 0x59) => Some((0x90, 0x5b)),
+                (0x90, 0x5a | 0x5b) => Some((0x90, 0x59)),
+                (0x91, 0x8c) => Some((0x92, 0x8c)),
+                (0x90, 0x87) => Some((0x91, 0x88)),
+                (0x90, 0x8a) => Some((0x91, 0x89)),
+                (0x90, 0x8b) => Some((0x90, 0x87)),
+                (0x90, 0x8c) => Some((0x92, 0x88)),
+                (0x90, 0x8d) => Some((0x92, 0x89)),
+                (0x91, 0x8d) => Some((0x92, 0x8d)),
+                (0x91, 0x8e) => Some((0x92, 0x8e)),
+                (0x91, 0x8f) => Some((0x91, 0x8d)),
+                _ => None,
+            }
+        } else if profile == NativeAbiProfile::WaveMaster2 {
+            match (code, id) {
+                (0x90, 0x1a) => Some((0x92, 0x1c)),
+                (0x90, 0x1b) => Some((0x92, 0x1d)),
+                // 41CCA0 -> 4057E0 inverts each byte in a type-3 bitmap.
+                (0x90, 0x1d) => Some((0x92, 0x19)),
+                (0x90, 0x1f) => Some((0x90, 0x0f)),
+                (0x90, 0x44) => Some((0x90, 0x4c)),
+                (0x90, 0x55) => Some((0x90, 0x56)),
+                (0x90, 0x56) => Some((0x90, 0x58)),
+                // 41E070 -> 408ED0 controls composition of the window background.
+                (0x90, 0x8f) => Some((0x92, 0x88)),
+                (0x90, 0x87) => Some((0x91, 0x88)),
+                (0x90, 0x8a) => Some((0x91, 0x89)),
+                (0x90, 0x8c) => Some((0x92, 0x8e)),
+                _ => None,
+            }
+        } else if profile == NativeAbiProfile::WaveMaster {
+            // 4192F0 -> 411080 reads a 16-byte tile header. Only the
+            // trailing u16 tile grid is passed to the display backend.
+            if (code, id) == (0x90, 0x76) {
+                let header = self.pop_ptr()?;
+                let object = self.pop_int()?;
+                self.resolve_range(header, 16)?;
+                let width = self.read_int(header, 1)?;
+                let height = self.read_int(header.wrapping_add(2), 1)?;
+                if self.read_int(header.wrapping_add(4), 1)? != 2 {
+                    return Err(VmError::Runtime("90:76: expected 16-bit map cells".into()));
+                }
+                self.upload_map_grid(api, object, width, height, header.wrapping_add(16))?;
+                return Ok(Some(Value::None));
+            }
+            match (code, id) {
                 (0x90, 0x19) => Some((0x92, 0x1c)),
+                (0x90, 0x1f) => Some((0x90, 0x0f)),
                 (0x90, 0x44) => Some((0x90, 0x4c)),
                 (0x90, 0x55) => Some((0x90, 0x56)),
                 (0x90, 0x56) => Some((0x90, 0x57)),
                 (0x90, 0x87) => Some((0x91, 0x88)),
                 (0x90, 0x8a) => Some((0x91, 0x89)),
                 (0x90, 0x8c) => Some((0x92, 0x8e)),
+                // 419900 -> 408120 composites a bitmap into the window.
+                (0x90, 0x8d) => Some((0x92, 0x8d)),
+                // 419A20 -> 408660 pushes success, cursor X and cursor Y.
+                (0x90, 0x8e) => Some((0x91, 0x8d)),
                 _ => None,
-            };
-            if let Some((group, target)) = equivalent {
-                let mut args = self.take_dispatch_call_frame(code, id)?;
-                if (code, id) == (0x90, 0x19) {
-                    // 418640 -> 410860 reads the text through the guest
-                    // string resolver before drawing into the bitmap.
+            }
+        } else {
+            None
+        };
+        if let Some((group, target)) = equivalent {
+            let mut args = self.take_dispatch_call_frame(code, id)?;
+            match (code, id) {
+                (0x90, 0x8a) if variants.window_spacing_8a => {
+                    let spacing = args[1].as_i32();
+                    if !(0..=100).contains(&spacing) {
+                        return Err(VmError::Runtime(format!("指定された隙間係数 [ {spacing} ] は無効です")));
+                    }
+                }
+                (0x90, 0x19 | 0x1a | 0x1b) => {
+                    // 418640 resolves the string before drawing into the bitmap.
                     args[3] = Value::Str(self.value_as_string_lossy(args[3].clone())?);
                 }
-                let mut call = NativeCallFrame::new(NativeOpcode { group, id: target }, args);
-                return api.call_graph(&mut call).map(Some);
+                (0x91, 0x98) if variants.early_text_layout || variants.four_arg_text_layout => {
+                    // 40F3D0 has neither the character spacing nor the ruby margin.
+                    if variants.four_arg_text_layout {
+                        args.insert(2, Value::Int(0));
+                    }
+                    args[0] = Value::Int((args[0].as_i32() as u32 / 10) as i32);
+                    args.insert(4, Value::Int(0));
+                }
+                (0x90, 0x5a | 0x5b) if variants.early_sprite_scale => {
+                    // 1.58 supplies scale factors followed by a clamp flag.
+                    let start = if id == 0x5a { 4 } else { 2 };
+                    if args.remove(start + 2).as_i32() != 0 {
+                        for scale in &mut args[start..start + 2] {
+                            *scale = Value::Int(scale.as_i32().min(1 << 16));
+                        }
+                    }
+                    if id == 0x5a {
+                        args.splice(4..4, [Value::Int(0), Value::Int(0), Value::Int(0)]);
+                        args.insert(9, Value::Int(0));
+                    }
+                }
+                // 410E00 takes independent X/Y stretch ratios. 4110F0 takes
+                // one stretch ratio followed by rotation. Both take a pivot.
+                // Adapt them to the later (rotation, scale_x, scale_y) form.
+                (0x90, 0x5a) => {
+                    args[6..=8].rotate_right(1);
+                    args[6] = Value::Int(0);
+                }
+                (0x90, 0x5b) => {
+                    args[8] = args[6].clone();
+                    args.swap(6, 7);
+                }
+                _ => {}
             }
+            let mut call = NativeCallFrame::new(NativeOpcode { group, id: target }, args);
+            let result = api.call_graph(&mut call)?;
+            let mut remaining = call.into_args();
+            let result = self.settle_native_call_outputs(code, id, &mut remaining, result);
+            return Ok(Some(result));
         }
         Ok(match (code, id) {
-            (0x91, 0x04) if self.native_abi_profile == NativeAbiProfile::ModernFused => {
+            (0x91, 0x04) => {
                 // 1400E30B0 -> DCProcRegisterBmp -> DCProcDecodeData.
                 // PopPtr returns a guest buffer, not a filename. Argument 2
                 // is its source byte count; it is not a decode-mode selector.
@@ -171,7 +321,7 @@ impl Vm {
                 self.write_int(destination.wrapping_add(4), 2, y as u32)?;
                 Some(Value::None)
             }
-            (0x91, 0xbd) if self.native_abi_profile == NativeAbiProfile::ModernFused => {
+            (0x91, 0xbd) => {
                 let initial = self.pop_int()?;
                 let duration = self.pop_int()?;
                 let curve_in = self.pop_int()?;
@@ -216,7 +366,7 @@ impl Vm {
                     &points,
                 )?))
             }
-            (0x92, 0x94) if self.native_abi_profile.supports_text_line_height_record() => {
+            (0x92, 0x94) => {
                 // BGI 1.656.3 491540 -> 43A830 also peeks when the BP output pointer is null.
                 let token = self.pop_int()?;
                 let destination = self.pop_ptr()?;
@@ -277,7 +427,7 @@ mod tests {
     #[test]
     fn version_native_procedure_waits_for_host_and_pushes_one_deferred_result() {
         let mut vm = Vm::new();
-        vm.start(&ethornell_script::parse_bp_program(None, &[0x17]));
+        vm.start(&crate::script::parse_bp_program(None, &[0x17]));
         vm.install_cprocedure(
             InstalledCProcedure::graph(
                 vm.thread.thread_id(),
@@ -347,7 +497,7 @@ mod tests {
     fn version_native_bitmap_registration_decodes_guest_bytes_and_defers_status() {
         let mut vm = Vm::new();
         vm.set_native_abi_profile(NativeAbiProfile::ModernFused);
-        vm.start(&ethornell_script::parse_bp_program(None, &[0x91, 4, 0x17]));
+        vm.start(&crate::script::parse_bp_program(None, &[0x91, 4, 0x17]));
         let raw = [
             1, 0, 1, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33,
         ];
